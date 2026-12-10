@@ -185,10 +185,10 @@ secure_state() {
 new_run() {
     RUN=$(mktemp -d "$STATE/$(date -u +%Y%m%dT%H%M%SZ)-XXXXXXXX") || return 1
     RUN_ID=${RUN##*/}
-    mkdir -m 700 "$RUN/files" && touch "$RUN/manifest" "$RUN/runtime" "$RUN/in-progress" || return 1
+    mkdir -m 700 "$RUN/files" && touch "$RUN/manifest" "$RUN/runtime" || return 1
     if [[ -s $STATE/latest ]]; then cp -- "$STATE/latest" "$RUN/previous" || return 1; fi
     printf '%s\n' "$RUN_ID" > "$RUN/new-latest" && mv -fT "$RUN/new-latest" "$STATE/latest" || return 1
-    say "Recovery run $RUN_ID"
+    touch "$RUN/in-progress" && say "Recovery run $RUN_ID"
 }
 
 # Record original metadata only for permission controls. Other entries retain full metadata.
@@ -408,7 +408,7 @@ control_auditd() {
     fi
 }
 control_fail2ban() {
-    local ports joined config actual
+    local ports joined config actual action property verified=0
     if ! have fail2ban-client || [[ ! -d /etc/fail2ban/jail.d ]]; then finding 'Fail2ban unavailable'; return 0; fi
     ports=$(live_ports) || { finding 'Fail2ban requires verified sshd listeners (socket activation needs manual review)'; return 0; }
     joined=$(paste -sd, <<< "$ports") || return 1
@@ -426,6 +426,12 @@ port = $joined"
     # Action parameters are backend-specific. Show the live actions for operator verification.
     actual=$(fail2ban-client get sshd actions) || return 1
     say "JAIL    $actual"
+    while read -r action; do
+        [[ $action =~ ^[a-zA-Z0-9_-]+$ ]] || continue
+        property=$(fail2ban-client get sshd action "$action" port 2>/dev/null) || continue
+        if [[ $property == "$joined" || ( $joined == 22 && $property == ssh ) ]]; then verified=1; fi
+    done <<< "$actual"
+    (( verified )) || finding "Verify live SSH ban action covers ports $joined"
 }
 control_pwquality() {
     if ! have pwscore || [[ ! -d /etc/security/pwquality.conf.d ]]; then
@@ -590,7 +596,7 @@ arm_watchdog() {
     {
         printf '%s\n' '#!/bin/bash' 'PATH=/usr/sbin:/usr/bin:/sbin:/bin' 'export PATH LC_ALL=C' 'umask 077' 'set -o pipefail'
         declare -p STATE RUN_ID SYS_FILE SSH_FILE AUDIT_FILE F2B_FILE PW_FILE APT_FILE
-        declare -f say fail stop_animation trusted_dir allowed_path secure_state open_run watchdog_paths disarm_watchdog restore_files restore_run
+        declare -f say fail stop_animation trusted_dir allowed_path secure_state open_run watchdog_paths disarm_watchdog restore_files finish_restore restore_run
         cat <<'RECOVERY'
 TMPFILE=''
 SPINNER=''
@@ -633,8 +639,17 @@ disarm_watchdog() {
     rm -f -- "$dir/$ACCESS_UNIT.timer" "$dir/$ACCESS_UNIT.service" &&
         systemctl daemon-reload && rm -f -- "$RUN/pending"
 }
+verify_ssh_policy() {
+    local config=$1 auth=$2 line
+    for line in "authenticationmethods $auth" 'permitrootlogin no' 'passwordauthentication no' 'pubkeyauthentication yes' 'permitemptypasswords no' 'maxauthtries 4' 'logingracetime 60'; do
+        grep -Fxiq "$line" <<< "$config" || { fail "Effective SSH setting differs: $line"; return 1; }
+    done
+    if [[ $ACCESS == mfa ]]; then
+        grep -Fxiq 'usepam yes' <<< "$config" && grep -Fxiq 'kbdinteractiveauthentication yes' <<< "$config" || return 1
+    fi
+}
 access_transaction() {
-    local ports port content auth config old_sessions fw_status line
+    local ports port content auth config old_sessions fw_status
     admin_session || { fail 'Use sudo from a real SSH session of the named member of sudo'; return 1; }
     if ! systemctl is-active --quiet ssh.service || ! sshd -t || ! ports=$(live_ports); then
         fail 'Cannot verify running SSH service and listeners'; return 1
@@ -673,12 +688,7 @@ MaxAuthTries 4'
         fi
         write_config "$SSH_FILE" 600 "$content
 AuthenticationMethods $auth" && sshd -t && config=$(sshd -T -C "$ADMIN_CONTEXT") || return 1
-        for line in "authenticationmethods $auth" 'permitrootlogin no' 'passwordauthentication no' 'pubkeyauthentication yes' 'permitemptypasswords no' 'maxauthtries 4' 'logingracetime 60'; do
-            grep -Fxiq "$line" <<< "$config" || { fail "Effective SSH setting differs: $line"; return 1; }
-        done
-        if [[ $ACCESS == mfa ]]; then
-            grep -Fxiq 'usepam yes' <<< "$config" && grep -Fxiq 'kbdinteractiveauthentication yes' <<< "$config" || return 1
-        fi
+        verify_ssh_policy "$config" "$auth" || return 1
         systemctl reload ssh.service && systemctl is-active --quiet ssh.service || return 1
     fi
     old_sessions=$(ss -Hntp state established) || return 1
@@ -694,8 +704,11 @@ confirm_access() {
     if ! open_run || [[ ! -f $RUN/pending || ! -f $RUN/ready ]] || ! read -r ADMIN < "$RUN/admin" || ! admin_session; then
         fail 'Confirmation requires the staged administrator and a real SSH connection'; return 1
     fi
-    if grep -Fxq "$SESSION" "$RUN/existing-sessions"; then fail 'Open a new TCP connection, disabling SSH multiplexing'; return 1; fi
-    if [[ $(<"$RUN/access") == firewall ]]; then
+    local result=0 auth config
+    [[ -s $RUN/existing-sessions && -r $RUN/existing-sessions ]] && read -r ACCESS < "$RUN/access" || return 1
+    grep -Fxq "$SESSION" "$RUN/existing-sessions" || result=$?
+    case $result in 0) fail 'Open a new TCP connection, disabling SSH multiplexing'; return 1 ;; 1) ;; *) return 1 ;; esac
+    if [[ $ACCESS == firewall ]]; then
         local peer port rule_dump
         peer=$(awk '{print $2}' <<< "$SESSION"); peer=${peer%:*}; peer=${peer#[}; peer=${peer%]}
         read -r SOURCE < "$RUN/source" || return 1
@@ -720,7 +733,11 @@ for line in sys.stdin:
         sys.exit(0)
 sys.exit(1)' "$SOURCE" "$port" <<< "$rule_dump" ||
             { fail 'Cannot verify the new source-specific UFW rule'; return 1; }
-    fi
+    elif [[ $ACCESS == ssh || $ACCESS == mfa ]]; then
+        auth=publickey
+        if [[ $ACCESS == mfa ]]; then auth=publickey,keyboard-interactive:pam; fi
+        config=$(sshd -T -C "$ADMIN_CONTEXT") && verify_ssh_policy "$config" "$auth" || return 1
+    else fail 'Unknown recorded access operation'; return 1; fi
     disarm_watchdog && touch "$RUN/confirmed" && rm -f -- "$RUN/in-progress" && say "Confirmed administrator access for $RUN_ID"
 }
 restore_files() {
@@ -744,10 +761,18 @@ restore_files() {
         esac
     done < "$RUN/manifest"
 }
+finish_restore() {
+    if [[ -s $STATE/latest && $(<"$STATE/latest") == "$RUN_ID" ]]; then
+        if [[ -s $RUN/previous ]]; then
+            cp -- "$RUN/previous" "$RUN/previous.tmp" && mv -fT "$RUN/previous.tmp" "$STATE/latest" || return 1
+        else rm -f -- "$STATE/latest" || return 1; fi
+    fi
+    rm -f -- "$RUN/in-progress"
+}
 restore_run() {
     local kind key value enabled active loaded order
     open_run || { fail 'Unknown or unsafe recovery run'; return 1; }
-    [[ ! -e $RUN/restored ]] || { rm -f -- "$RUN/in-progress" && say "Already restored $RUN_ID"; return $?; }
+    [[ ! -e $RUN/restored ]] || { finish_restore && say "Already restored $RUN_ID"; return $?; }
     if [[ -s $STATE/latest && $(<"$STATE/latest") != "$RUN_ID" ]]; then
         fail "Restore the newest run first: $(<"$STATE/latest")"; return 1
     fi
@@ -776,10 +801,7 @@ restore_run() {
         esac
     done <<< "$order"
     if [[ -e $RUN/pending ]]; then disarm_watchdog || return 1; fi
-    if [[ -s $RUN/previous ]]; then
-        cp -- "$RUN/previous" "$RUN/previous.tmp" && mv -fT "$RUN/previous.tmp" "$STATE/latest" || return 1
-    else rm -f -- "$STATE/latest" || return 1; fi
-    touch "$RUN/restored" && rm -f -- "$RUN/in-progress" && say "Restored configuration and tracked runtime settings for $RUN_ID"
+    touch "$RUN/restored" && finish_restore && say "Restored configuration and tracked runtime settings for $RUN_ID"
 }
 
 legacy_paths() {
@@ -844,7 +866,7 @@ host_audit() {
     if [[ $OS_ID == ubuntu ]]; then
         finding 'Verify Ubuntu Pro security-status and entitlement for Universe, ESM Apps/Infra and third-party packages'
     elif have check-support-status; then
-        output=$(check-support-status --type ended 2>/dev/null); resolved=$?
+        output=$(check-support-status 2>/dev/null); resolved=$?
         if ((resolved != 0)) || [[ -n $output ]]; then finding "Review Debian package support status: $output"; fi
     else finding 'Package-level support inventory requires debian-security-support'; fi
     if [[ -e /run/reboot-required ]]; then finding 'Package-maintainer reboot marker present'
@@ -920,7 +942,7 @@ main() {
     parse "$@" || result=$?
     if ((result == 10)); then return 0; fi
     ((result == 0)) || return "$result"
-    if ((INTERACTIVE)); then
+    if ((INTERACTIVE && MODE_ARG == 0)); then
         [[ -t 0 && -t 1 ]] || { die_usage 'Interactive mode requires a terminal'; return 2; }
         printf 'Mode [audit/dry-run/apply] (%s): ' "$MODE"
         read -r choice || return 2
