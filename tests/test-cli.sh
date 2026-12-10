@@ -54,6 +54,10 @@ plain_output
 
 check 'unknown option' 2 "${unprivileged[@]}" "${cli[@]}" --unknown-option
 check 'unknown control' 2 "${unprivileged[@]}" "${cli[@]}" --dry-run --controls bogus
+check 'reject unsupported expiry duration' 2 "${unprivileged[@]}" "${cli[@]}" --dry-run --password-expiry-days 60 --users nobody
+check 'reject missing explicit expiry users' 2 "${unprivileged[@]}" "${cli[@]}" --dry-run --password-expiry-days 90
+check 'read-only expiry evaluation without shadow privilege' 3 "${unprivileged[@]}" "${cli[@]}" --dry-run --password-expiry-days 90 --users nobody
+plain_output
 check 'unknown role' 2 "${unprivileged[@]}" "${cli[@]}" --dry-run --role bogus
 check 'unprivileged dry run on a read-only system' 3 "${unprivileged[@]}" "${cli[@]}" --dry-run
 contains 'PLAN '
