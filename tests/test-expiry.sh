@@ -25,8 +25,8 @@ field() { awk -F: -v user="$1" -v n="$2" '$1==user {print $n; found++} END {exit
 invoke() ( main "$@" )
 today=$(( $(date +%s) / 86400 ))
 # Artificial field values cannot authenticate a user.
-old_hash='$6$testing$unusable-first-hash'
-new_hash='$6$testing$unusable-replacement-hash'
+old_hash="\$6\$testing\$unusable-first-hash"
+new_hash="\$6\$testing\$unusable-replacement-hash"
 accounts=(ageplain agemfa ageunknown agekey agestrict agelocked ageunlisted agedisabled agehighmin ageinactive)
 for user in "${accounts[@]}"; do
     useradd -m -s /bin/bash -p "$old_hash" "$user"
