@@ -14,11 +14,12 @@ PW_FILE=/etc/security/pwquality.conf.d/90-cis-hardening.conf
 APT_FILE=/etc/apt/apt.conf.d/99cis-periodic
 MODE=audit ROLE=server CONTROLS=sysctl,permissions ACCESS= ADMIN= SOURCE= ACTION= RUN_ID=
 ANIMATION=1 INTERACTIVE=0 AUDIT_LOGS= RUN= SPINNER= TMPFILE= FINDINGS=0 FAILURES=0
+OS_ID= OS_SUITE=
 CONTROL_ARG=0 ROLE_ARG=0 MODE_ARG=0 ADMIN_CONTEXT= ACCESS_UNIT=
 
 usage() {
     cat <<'HELP'
-Aureum CIS Hardening 2.0 | Debian 12 and 13
+Aureum CIS Hardening 2.0 | Debian 12/13 and Ubuntu 22.04/24.04/26.04 LTS
   cis_hardening.sh [--audit | --dry-run | --apply] [--role server|router]
                    [--controls sysctl,permissions,auditd,fail2ban,pwquality,updates,clamav,aide]
                    [--audit-logs 2..99] [--no-animation] [--interactive]
@@ -129,16 +130,19 @@ stop_animation() {
 cleanup() { stop_animation; [[ -z $TMPFILE ]] || rm -f -- "$TMPFILE"; }
 
 preflight() {
-    local ID='' VERSION_ID='' container_status
+    local ID='' VERSION_ID='' VERSION_CODENAME='' container_status
     [[ -r /etc/os-release ]] || { die_usage 'Cannot identify OS'; return 2; }
     # shellcheck disable=SC1091
     . /etc/os-release
-    [[ $ID == debian && ( $VERSION_ID == 12 || $VERSION_ID == 13 ) ]] ||
-        { die_usage "Supported targets are Debian 12/13. Detected $ID $VERSION_ID"; return 2; }
+    case "$ID:$VERSION_ID" in
+        debian:12|debian:13|ubuntu:22.04|ubuntu:24.04|ubuntu:26.04) ;;
+        *) die_usage "Supported targets are Debian 12/13 and Ubuntu 22.04/24.04/26.04 LTS. Detected $ID $VERSION_ID"; return 2 ;;
+    esac
+    OS_ID=$ID; OS_SUITE=$VERSION_CODENAME
     if [[ $MODE != apply && $ACTION != restore && $ACTION != confirm-access ]]; then return 0; fi
     (( EUID == 0 )) || { die_usage 'Changes require root'; return 2; }
     [[ -d /run/systemd/system && ! -e /etc/pve && ! -e /usr/bin/pveversion && ! -e /.dockerenv && ! -e /run/.containerenv ]] ||
-        { die_usage 'Writes require a Debian systemd host or VM. Proxmox hosts and containers are audit-only'; return 2; }
+        { die_usage 'Writes require a supported systemd host or VM. Proxmox hosts and containers are audit-only'; return 2; }
     have systemd-detect-virt || { die_usage 'Cannot establish virtualization scope'; return 2; }
     systemd-detect-virt --container --quiet; container_status=$?
     (( container_status == 1 )) || { die_usage 'Container or unknown virtualization scope'; return 2; }
@@ -254,11 +258,15 @@ SYS
     fi
 }
 control_sysctl() {
-    local key val actual settings
+    local key val actual settings family forwarding dev knob
     settings=$(sysctl_settings) || return 1
     if [[ $MODE == apply ]]; then
-        if [[ $ROLE == server && $(sysctl -n net.ipv4.ip_forward) == 1 ]]; then
-            fail 'Forwarding is active. Review workload and use --role router'; return 1
+        if [[ $ROLE == server ]]; then
+            for family in ipv4 ipv6; do
+                [[ -d /proc/sys/net/$family ]] || continue
+                forwarding=$(sysctl -n "net.$family.conf.all.forwarding") && [[ $forwarding == 0 ]] ||
+                    { fail "Active or unknown $family forwarding; review --role router"; return 1; }
+            done
         fi
         while IFS='=' read -r key val; do
             actual=$(sysctl -n "$key") || return 1
@@ -275,6 +283,16 @@ $settings" || return 1
             finding "$key is $actual, expected $val"
         fi
     done <<< "$settings"
+    if [[ $ROLE == server ]]; then
+        for dev in /proc/sys/net/{ipv4,ipv6}/conf/*; do
+            [[ -d $dev && $dev != */all && $dev != */default ]] || continue
+            for knob in accept_redirects send_redirects accept_source_route; do
+                [[ -r $dev/$knob ]] || continue
+                read -r actual < "$dev/$knob" || return 1
+                [[ $actual == 0 || $actual == -1 ]] || finding "Review interface override $dev/$knob=$actual"
+            done
+        done
+    fi
     if [[ $MODE != apply && ! -f $SYS_FILE ]]; then finding "Persistent baseline missing at $SYS_FILE"; fi
 }
 control_permissions() {
@@ -314,10 +332,17 @@ ssh_ports() {
     awk '$1=="port" && $2 ~ /^[0-9]+$/ && $2>0 && $2<=65535 {if(!seen[$2]++) print $2; n++} END {exit !n}' <<< "$effective"
 }
 live_ports() {
-    local ports port listeners
+    local ports port listeners socket_list= triggered= socket_ports=
     ports=$(ssh_ports) && listeners=$(ss -H -ltnp) || return 1
+    if systemctl is-active --quiet ssh.socket 2>/dev/null; then
+        triggered=$(systemctl show -p Triggers --value ssh.socket) && [[ " $triggered " == *' ssh.service '* ]] || return 1
+        socket_list=$(systemctl show -p Listen --value ssh.socket) || return 1
+        socket_ports=$(awk '{for(i=2;i<=NF;i++) if($i=="(Stream)") {n=split($(i-1),a,":"); if(a[n]~/^[0-9]+$/) print a[n]}}' <<< "$socket_list" | sort -nu) || return 1
+        [[ -n $socket_ports ]] || return 1
+        ports=$socket_ports
+    fi
     while read -r port; do
-        awk -v p="$port" '$4 ~ (":" p "$") && /"sshd"/ {ok=1} END {exit !ok}' <<< "$listeners" ||
+        awk -v p="$port" -v socket="$socket_list" '$4 ~ (":" p "$") && (/"sshd"/ || (socket!="" && /"systemd",pid=1,/)) {ok=1} END {exit !ok}' <<< "$listeners" ||
             { printf 'Cannot verify sshd owns configured TCP port %s\n' "$port" >&2; return 1; }
     done <<< "$ports"
     printf '%s\n' "$ports"
@@ -499,9 +524,9 @@ mfa_ready() {
     local user line users home token owner mode
     # A dedicated, already-enrolled OTP PAM flow is required. Never uncomment,
     # append to, or replace the distribution's common-auth/password controls.
-    line=$(awk '$1=="auth" || $1=="@include" && $2=="common-auth" {sub(/[[:space:]]*#.*/,""); print $0}' /etc/pam.d/sshd) || return 1
+    line=$(awk '$1=="auth" || $1=="-auth" || ($1=="@include" && $2 !~ /^common-(account|password|session)$/) {sub(/[[:space:]]*#.*/,""); print $0}' /etc/pam.d/sshd) || return 1
     [[ $line =~ ^[[:space:]]*auth[[:space:]]+(required|requisite)[[:space:]]+pam_google_authenticator\.so[[:space:]]*$ ]] || return 1
-    users=$(sshd -T | awk '$1=="allowusers" {print $2}') || return 1
+    users=$(sshd -T -C "$ADMIN_CONTEXT" | awk '$1=="allowusers" {for(i=2;i<=NF;i++) print $i}') || return 1
     [[ -n $users ]] && grep -Fxq "$ADMIN" <<< "$users" || return 1
     while read -r user; do
         [[ $user =~ ^[a-z_][a-z0-9_-]*$ ]] && verify_key "$user" || return 1
@@ -518,7 +543,15 @@ arm_watchdog() {
     watchdog_paths
     trusted_dir "$dir" && [[ ! -e $dir/$ACCESS_UNIT.timer && ! -L $dir/$ACCESS_UNIT.timer &&
         ! -e $dir/$ACCESS_UNIT.service && ! -L $dir/$ACCESS_UNIT.service ]] || return 1
-    install -m 700 -- "${BASH_SOURCE[0]}" "$RUN/revert.sh" || return 1
+    # Serialize the recovery functions already loaded in this process. The caller
+    # may have launched a checkout from an unprivileged, writable directory.
+    {
+        printf '%s\n' '#!/bin/bash' 'PATH=/usr/sbin:/usr/bin:/sbin:/bin' 'export PATH LC_ALL=C' 'umask 077' 'set -o pipefail'
+        declare -p STATE RUN_ID SYS_FILE SSH_FILE AUDIT_FILE F2B_FILE PW_FILE APT_FILE
+        declare -f say fail trusted_dir allowed_path secure_state open_run watchdog_paths disarm_watchdog restore_files restore_run
+        printf '%s\n' 'TMPFILE= FAILURES=0' 'trap '\''[[ -z $TMPFILE ]] || rm -f -- "$TMPFILE"'\'' EXIT' \
+            'secure_state && open_run || exit 1' '[[ -e $RUN/pending ]] || exit 0' 'restore_run'
+    } > "$RUN/revert.sh" && chmod 700 "$RUN/revert.sh" || return 1
     cat > "$RUN/watchdog.service" <<EOF
 [Unit]
 Description=Restore pending CIS access transaction $RUN_ID
@@ -526,7 +559,7 @@ ConditionPathExists=$RUN/pending
 After=network.target
 [Service]
 Type=oneshot
-ExecStart=/bin/bash $RUN/revert.sh --restore $RUN_ID
+ExecStart=/bin/bash $RUN/revert.sh
 Restart=on-failure
 RestartSec=15
 EOF
@@ -555,7 +588,7 @@ access_transaction() {
     local ports port content auth config old_sessions fw_status line
     admin_session || { fail 'Use sudo from a real SSH session of the named member of sudo'; return 1; }
     systemctl is-active --quiet ssh.service && sshd -t && ports=$(live_ports) ||
-        { fail 'Cannot verify running Debian SSH service and listeners'; return 1; }
+        { fail 'Cannot verify running SSH service and listeners'; return 1; }
     if [[ $ACCESS == firewall ]]; then
         have python3 && python3 -c 'import ipaddress,sys; n=ipaddress.ip_network(sys.argv[1],strict=True); assert n.prefixlen and not n.is_multicast' "$SOURCE" &&
             fw_status=$(ufw status) && grep -Fxq 'Status: active' <<< "$fw_status" ||
@@ -566,8 +599,6 @@ access_transaction() {
         if [[ $ACCESS == mfa ]]; then mfa_ready || { fail 'MFA requires a vetted OTP-only PAM auth stack and enrollment for every explicit AllowUsers account'; return 1; }; fi
     fi
     new_run && printf '%s\n' "$ADMIN" > "$RUN/admin" && printf '%s\n' "$ACCESS" > "$RUN/access" || return 1
-    old_sessions=$(ss -Hntp state established) || return 1
-    awk '{print $3, $4}' <<< "$old_sessions" > "$RUN/existing-sessions" || return 1
     if [[ $ACCESS == firewall ]]; then
         snapshot file /etc/ufw/user.rules && snapshot file /etc/ufw/user6.rules && record reload ufw - || return 1
     else
@@ -599,7 +630,9 @@ AuthenticationMethods $auth" && sshd -t && config=$(sshd -T -C "$ADMIN_CONTEXT")
         fi
         systemctl reload ssh.service && systemctl is-active --quiet ssh.service || return 1
     fi
-    touch "$RUN/ready" || return 1
+    old_sessions=$(ss -Hntp state established) || return 1
+    awk '{print $3, $4}' <<< "$old_sessions" > "$RUN/existing-sessions" || return 1
+    printf '%s\n' "$SOURCE" > "$RUN/source" && touch "$RUN/ready" || return 1
     finding "Open a new SSH TCP connection as $ADMIN, then sudo $0 --confirm-access $RUN_ID within five minutes"
 }
 open_run() {
@@ -610,6 +643,18 @@ confirm_access() {
     open_run && [[ -f $RUN/pending && -f $RUN/ready ]] && read -r ADMIN < "$RUN/admin" &&
         admin_session || { fail 'Confirmation requires the staged administrator and a real SSH connection'; return 1; }
     if grep -Fxq "$SESSION" "$RUN/existing-sessions"; then fail 'Open a new TCP connection, disabling SSH multiplexing'; return 1; fi
+    if [[ $(<"$RUN/access") == firewall ]]; then
+        local peer port rule_dump
+        peer=$(awk '{print $2}' <<< "$SESSION"); peer=${peer%:*}; peer=${peer#[}; peer=${peer%]}
+        read -r SOURCE < "$RUN/source" || return 1
+        python3 -c 'import ipaddress,sys; sys.exit(ipaddress.ip_address(sys.argv[1]) not in ipaddress.ip_network(sys.argv[2]))' "$peer" "$SOURCE" ||
+            { fail 'Confirm from inside the allowed management network'; return 1; }
+        port=${SESSION%% *}; port=${port##*:}
+        rule_dump=$(ufw show added) || return 1
+        # UFW may canonicalize /32 and /128 networks to an individual address.
+        grep -F "from ${SOURCE%/*}" <<< "$rule_dump" | grep -E "(port $port( |$)|$port/tcp( |$))" >/dev/null ||
+            { fail 'Cannot verify the new source-specific UFW rule'; return 1; }
+    fi
     disarm_watchdog && touch "$RUN/confirmed" && say "Confirmed administrator access for $RUN_ID"
 }
 restore_files() {
@@ -619,7 +664,9 @@ restore_files() {
         allowed_path "$path" && trusted_dir "$(dirname "$path")" && [[ ! -L $path ]] || return 1
         case $kind in
             absent) [[ ! -d $path ]] && rm -f -- "$path" || return 1 ;;
-            meta) IFS=: read -r uid gid mode <<< "$meta"
+            meta) if [[ $path == /etc/sudoers.d ]]; then [[ -d $path ]] || return 1
+                else [[ -f $path && $(stat -c %h "$path") == 1 ]] || return 1; fi
+                IFS=: read -r uid gid mode <<< "$meta"
                 [[ $uid =~ ^[0-9]+$ && $gid =~ ^[0-9]+$ && $mode =~ ^[0-7]{1,4}$ ]] &&
                     chown "$uid:$gid" "$path" && chmod "$mode" "$path" || return 1 ;;
             file) copy=$RUN/files/${path//\//_}
@@ -713,9 +760,17 @@ host_audit() {
         origins=$(apt-cache -o Dir::Cache::pkgcache='' -o Dir::Cache::srcpkgcache='' policy 2>/dev/null) || origins=
         stop_animation
         awk '/release .*o=/ {print "REPO    " $0}' <<< "$origins"
-        grep -Eq 'o=Debian,.*(security|Security)' <<< "$origins" || finding 'Debian security archive absent from cached policy; verify source lists and cache freshness'
+        if [[ $OS_ID == ubuntu ]]; then
+            grep -F "o=Ubuntu," <<< "$origins" | grep -F "a=$OS_SUITE-security," >/dev/null ||
+                finding "Ubuntu $OS_SUITE-security pocket absent from cached policy; verify source lists and cache freshness"
+        else
+            grep -F "o=Debian," <<< "$origins" | grep -F "n=$OS_SUITE-security," >/dev/null ||
+                finding "Debian $OS_SUITE-security archive absent from cached policy; verify source lists and cache freshness"
+        fi
     fi
-    if have check-support-status; then
+    if [[ $OS_ID == ubuntu ]]; then
+        finding 'Verify Ubuntu Pro security-status and entitlement for Universe, ESM Apps/Infra and third-party packages'
+    elif have check-support-status; then
         output=$(check-support-status --type ended 2>/dev/null); resolved=$?
         if ((resolved != 0)) || [[ -n $output ]]; then finding "Review Debian package support status: $output"; fi
     else finding 'Package-level support inventory requires debian-security-support'; fi
@@ -734,9 +789,10 @@ packages() {
     local reply plan
     if [[ $ACTION == install-tools ]]; then
         args=(install --no-install-recommends auditd fail2ban python3-systemd aide aide-common
-            clamav clamav-freshclam apparmor apparmor-utils unattended-upgrades debian-security-support
+            clamav clamav-freshclam apparmor apparmor-utils unattended-upgrades
             libpam-pwquality libpwquality-tools lynis)
-    else args=(upgrade); fi
+        if [[ $OS_ID == debian ]]; then args+=(debian-security-support); fi
+    else args=(--with-new-pkgs upgrade); fi
     [[ -t 0 && -t 1 ]] || { fail 'Package transactions require an interactive terminal'; return 1; }
     printf 'Refresh APT indices and simulate the package transaction? [y/N] '
     read -r reply && [[ $reply == y || $reply == Y ]] || { say 'Cancelled'; return 0; }
@@ -746,7 +802,14 @@ packages() {
     printf 'Apply this package transaction? Configuration restore does not undo packages. [y/N] '
     read -r reply && [[ $reply == y || $reply == Y ]] || { say 'Cancelled'; return 0; }
     apt-get --no-remove "${args[@]}" || return 1
-    dpkg --audit || return 1
+    plan=$(dpkg --audit) || return 1
+    if [[ -n $plan ]]; then finding "Incomplete package state: $plan"; fi
+    plan=$(apt-get --simulate --no-remove --with-new-pkgs upgrade) || return 1
+    if grep -Eq '^Inst |[1-9][0-9]* not upgraded' <<< "$plan"; then finding "Pending or held upgrades: $plan"; fi
+    say "KERNEL  Running $(uname -r)"
+    if have needrestart; then
+        needrestart -b -r l || finding 'Review needrestart kernel and service status'
+    else finding 'Install needrestart or compare running kernel and services with updated packages'; fi
     [[ ! -e /run/reboot-required ]] || finding 'Reboot requested by a package maintainer'
 }
 init_aide() {
