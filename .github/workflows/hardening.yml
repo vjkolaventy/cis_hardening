@@ -46,11 +46,16 @@ jobs:
           persist-credentials: false
       - name: Test in an isolated Linux container
         run: bash tests/test-cli.sh "${{ matrix.image }}"
-      - name: Verify installed AIDE and password-quality packages
+      - name: Build the distribution package fixture
+        run: docker build --build-arg BASE_IMAGE="${{ matrix.image }}" -t hardening-packages tests
+      - name: Verify packaged tooling, account aging and MFA exemptions offline
         run: |
-          docker run --rm --security-opt=no-new-privileges \
-            --mount "type=bind,src=$PWD,dst=/src,readonly" \
-            "${{ matrix.image }}" bash /src/tests/test-packages.sh
+          for test in test-packages.sh test-expiry.sh; do
+            docker run --rm --network none --security-opt=no-new-privileges \
+              --mount "type=bind,src=$PWD,dst=/src,readonly" \
+              --tmpfs /fixtures:rw,nodev,nosuid,noexec,mode=0700 \
+              hardening-packages bash "/src/tests/$test"
+          done
 
   systemd:
     name: Ubuntu 24.04 hosted VM recovery
