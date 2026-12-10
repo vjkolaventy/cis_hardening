@@ -903,9 +903,9 @@ packages() {
     apt-get update || return 1
     plan=$(apt-get --simulate --no-remove "${args[@]}") || return 1
     say "$plan"
-    printf 'Apply this package transaction? Configuration restore does not undo packages. [y/N] '
+    printf 'Apply this package transaction? Maintainer scripts may restart services. Recover packages separately. [y/N] '
     if ! read -r reply || [[ $reply != y && $reply != Y ]]; then say 'Cancelled'; return 0; fi
-    apt-get --no-remove "${args[@]}" || return 1
+    NEEDRESTART_SUSPEND=1 apt-get --no-remove "${args[@]}" || return 1
     plan=$(dpkg --audit) || return 1
     if [[ -n $plan ]]; then finding "Incomplete package state: $plan"; fi
     plan=$(apt-get --simulate --no-remove --with-new-pkgs upgrade) || return 1
