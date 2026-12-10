@@ -439,6 +439,15 @@ port = $joined"
     done <<< "$actual"
     (( verified )) || finding "Verify live SSH ban action covers ports $joined"
 }
+verify_password_checker() {
+    local score
+    # Synthetic input, never passed to an account or used as a credential.
+    score=$(printf '%s\n' 'Ra5@wK3!gZ8%Tj7+Vn2?Fu9=Qe4#Lp6^Dx1&Hy8' | pwscore) || {
+        fail 'Strong quality probe failed. Check CrackLib dictionaries and local password policy'; return 1
+    }
+    [[ $score =~ ^([0-9]|[1-9][0-9]|100)$ ]] || { fail 'pwscore returned an invalid quality score'; return 1; }
+    if printf '%s\n' 'xyz' | pwscore >/dev/null 2>&1; then fail 'Password quality check accepted a three-character password'; return 1; fi
+}
 control_pwquality() {
     if ! have pwscore || [[ ! -d /etc/security/pwquality.conf.d ]]; then
         finding 'Install libpam-pwquality and libpwquality-tools'; return 0
@@ -446,18 +455,19 @@ control_pwquality() {
     if ! grep -Eq '^[[:space:]]*password[[:space:]]+(requisite|required)[[:space:]]+pam_pwquality\.so([[:space:]]|$)' /etc/pam.d/common-password; then
         finding 'Activate Debian pwquality profile with pam-auth-update and verify control order'; return 0
     fi
+    verify_password_checker || return 1
     if [[ $MODE == apply ]]; then
         write_config "$PW_FILE" 644 'minlen = 14
 minclass = 3
 difok = 4
 maxrepeat = 3
 enforce_for_root' || return 1
+        verify_password_checker || return 1
     fi
     if [[ ! -r $PW_FILE ]]; then finding 'Managed password quality policy missing'; fi
     if grep -Eiq '^[[:space:]]*(minlen|minclass|difok|maxrepeat|enforce_for_root)[[:space:]=]' /etc/security/pwquality.conf; then
         finding 'Main pwquality.conf can override drop-ins; verify local policy'
     fi
-    if printf '%s\n' 'xyz' | pwscore >/dev/null 2>&1; then fail 'Password quality check accepted a three-character password'; return 1; fi
 }
 control_updates() {
     local config timers unit
@@ -891,7 +901,7 @@ packages() {
     if [[ $ACTION == install-tools ]]; then
         args=(install --no-install-recommends auditd needrestart aide aide-common
             clamav clamav-freshclam apparmor apparmor-utils unattended-upgrades
-            libpam-pwquality libpwquality-tools lynis)
+            cracklib-runtime wamerican libpam-pwquality libpwquality-tools lynis)
         if systemctl is-active --quiet crowdsec-firewall-bouncer.service 2>/dev/null; then
             finding 'Keeping the active host CrowdSec firewall bouncer. Verify its SSH decisions and enforcement'
         else args+=(fail2ban python3-systemd); fi
@@ -906,6 +916,7 @@ packages() {
     printf 'Apply this package transaction? Maintainer scripts may restart services. Recover packages separately. [y/N] '
     if ! read -r reply || [[ $reply != y && $reply != Y ]]; then say 'Cancelled'; return 0; fi
     NEEDRESTART_SUSPEND=1 apt-get --no-remove "${args[@]}" || return 1
+    if [[ $ACTION == install-tools ]]; then verify_password_checker || return 1; fi
     plan=$(dpkg --audit) || return 1
     if [[ -n $plan ]]; then finding "Incomplete package state: $plan"; fi
     plan=$(apt-get --simulate --no-remove --with-new-pkgs upgrade) || return 1
