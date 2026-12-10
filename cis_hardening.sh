@@ -108,14 +108,14 @@ parse() {
 }
 
 start_animation() {
-    local label=$1
+    local label=$1 owner_pid=$BASHPID
     [[ $ANIMATION == 1 && -t 1 && -t 2 && -n ${TERM:-} && $TERM != dumb && ! -v NO_COLOR ]] || return 0
     (
         local -a frames=('⠋' '⠙' '⠹' '⠸' '⠼' '⠴' '⠦' '⠧' '⠇' '⠏')
         local i=0
-        while :; do
-            printf '\r\033[2K\033[36m%s\033[0m  %s' "${frames[i]}" "$label" >&2
-            i=$(( (i+1) % ${#frames[@]} )); sleep 0.1
+        while kill -0 "$owner_pid" 2>/dev/null; do
+            printf '\r\033[2K\033[36m%s\033[0m  %s' "${frames[i]}" "$label" >&2 || break
+            i=$(( (i+1) % ${#frames[@]} )); sleep 0.1 || break
         done
     ) &
     SPINNER=$!
@@ -127,7 +127,13 @@ stop_animation() {
         SPINNER=; printf '\r\033[2K' >&2
     fi
 }
-cleanup() { stop_animation; [[ -z $TMPFILE ]] || rm -f -- "$TMPFILE"; }
+cleanup() {
+    stop_animation
+    [[ -z $TMPFILE ]] || rm -f -- "$TMPFILE"
+    if [[ -n $RUN && -e $RUN/in-progress && ! -e $RUN/ready ]]; then
+        printf 'Incomplete transaction %s. Recover with --restore %s\n' "$RUN_ID" "$RUN_ID" >&2
+    fi
+}
 
 preflight() {
     local ID='' VERSION_ID='' VERSION_CODENAME='' container_status
@@ -179,7 +185,9 @@ secure_state() {
 new_run() {
     RUN=$(mktemp -d "$STATE/$(date -u +%Y%m%dT%H%M%SZ)-XXXXXXXX") || return 1
     RUN_ID=${RUN##*/}
-    mkdir -m 700 "$RUN/files" && touch "$RUN/manifest" "$RUN/runtime" || return 1
+    mkdir -m 700 "$RUN/files" && touch "$RUN/manifest" "$RUN/runtime" "$RUN/in-progress" || return 1
+    if [[ -s $STATE/latest ]]; then cp -- "$STATE/latest" "$RUN/previous" || return 1; fi
+    printf '%s\n' "$RUN_ID" > "$RUN/new-latest" && mv -fT "$RUN/new-latest" "$STATE/latest" || return 1
     say "Recovery run $RUN_ID"
 }
 
@@ -258,7 +266,7 @@ SYS
     fi
 }
 control_sysctl() {
-    local key val actual settings family forwarding dev knob
+    local key val actual settings family forwarding dev knob merged persisted
     settings=$(sysctl_settings) || return 1
     if [[ $MODE == apply ]]; then
         if [[ $ROLE == server ]]; then
@@ -277,12 +285,21 @@ $settings" || return 1
     fi
     while IFS='=' read -r key val; do
         if [[ $MODE == apply ]]; then sysctl -q -w "$key=$val" || return 1; fi
-        actual=$(sysctl -n "$key" 2>/dev/null) || { finding "Cannot inspect $key"; continue; }
+        actual=$(sysctl -n "$key" 2>/dev/null) || { [[ $MODE != apply ]] || return 1; finding "Cannot inspect $key"; continue; }
         if [[ $actual != "$val" ]]; then
             [[ $MODE != apply ]] || return 1
             finding "$key is $actual, expected $val"
         fi
     done <<< "$settings"
+    if merged=$(systemd-analyze cat-config sysctl.d 2>/dev/null); then
+        while IFS='=' read -r key val; do
+            persisted=$(awk -F= -v key="$key" '
+                /^[[:space:]]*[#;]/ {next}
+                {gsub(/[[:space:]]/,"",$1); sub(/^-/,"",$1); gsub(/\//,".",$1)}
+                $1==key {v=$2; sub(/[;#].*/,"",v); gsub(/[[:space:]]/,"",v)} END{print v}' <<< "$merged") || return 1
+            if [[ $persisted != "$val" ]]; then finding "Boot policy for $key is ${persisted:-unset}, expected $val"; fi
+        done <<< "$settings"
+    else finding 'Cannot verify merged sysctl.d boot policy'; fi
     if [[ $ROLE == server ]]; then
         for dev in /proc/sys/net/{ipv4,ipv6}/conf/*; do
             [[ -d $dev && $dev != */all && $dev != */default ]] || continue
@@ -356,6 +373,7 @@ audit_rules() {
 control_auditd() {
     local rules loaded status rule path content
     have auditctl && [[ -d /etc/audit/rules.d ]] || { finding 'Install auditd and review storage capacity'; return 0; }
+    systemctl is-enabled --quiet auditd.service || finding 'Enable auditd at boot after reviewing local policy'
     systemctl is-active --quiet auditd.service || { finding 'auditd.service needs activation'; return 0; }
     rules=$(audit_rules) && [[ -n $rules ]] || return 1
     status=$(auditctl -s 2>/dev/null) && loaded=$(auditctl -l 2>/dev/null) ||
@@ -379,7 +397,10 @@ control_auditd() {
         record watch "$path" cis_identity && auditctl -w "$path" -p wa -k cis_identity || return 1
         loaded=$(auditctl -l) && grep -Fxq -- "$rule" <<< "$loaded" || return 1
     done <<< "$rules"
-    if [[ ! -r $AUDIT_FILE ]]; then finding 'Persistent managed audit rules missing'; fi
+    if [[ ! -r $AUDIT_FILE || $(cat "$AUDIT_FILE" 2>/dev/null) != "$rules" ]]; then finding 'Persistent managed audit rules differ from expected watches'; fi
+    if ! systemctl cat auditd.service audit-rules.service 2>/dev/null | grep -E '(augenrules|audit-rules).*--load' >/dev/null; then
+        finding 'Verify the boot rule loader compiles rules.d on this audit package'
+    fi
     if [[ -r /etc/audit/auditd.conf ]]; then
         awk -F= '/^[ \t]*(max_log_file|num_logs|max_log_file_action|space_left_action|admin_space_left_action|disk_full_action)[ \t]*=/ {print "AUDIT   " $0}' /etc/audit/auditd.conf
     fi
@@ -486,13 +507,19 @@ control_aide() {
 # Identify the actual TCP connection held by an sshd ancestor, independent of
 # client-supplied environment. A second sudo login must use a new TCP connection.
 ssh_session() {
-    local pid=$PPID comm parent rows row
-    rows=$(ss -Hntp state established) || return 1
+    local pid=$PPID comm parent rows row exe owner ports port
+    rows=$(ss -Hntp state established) && ports=$(live_ports) || return 1
     while [[ $pid =~ ^[0-9]+$ && $pid -gt 1 ]]; do
         read -r comm < "/proc/$pid/comm" || return 1
         case $comm in sshd|sshd-session|sshd-auth)
-            row=$(awk -v p="pid=$pid," 'index($0,p) {print $3, $4; exit}' <<< "$rows") || return 1
-            if [[ -n $row ]]; then printf '%s\n' "$row"; return 0; fi ;;
+            exe=$(readlink "/proc/$pid/exe") || return 1
+            owner=$(awk '/^Uid:/ {print $3}' "/proc/$pid/status") || return 1
+            if [[ $owner == 0 && ( $exe == /usr/sbin/sshd || $exe == /usr/lib/openssh/sshd-session || $exe == /usr/lib/openssh/sshd-auth ) ]]; then
+                while read -r port; do
+                    row=$(awk -v p="pid=$pid," -v port="$port" 'index($0,p) && $3 ~ (":" port "$") {print $3, $4; exit}' <<< "$rows") || return 1
+                    if [[ -n $row ]]; then printf '%s\n' "$row"; return 0; fi
+                done <<< "$ports"
+            fi ;;
         esac
         parent=$(awk '/^PPid:/ {print $2}' "/proc/$pid/status") || return 1
         pid=$parent
@@ -521,11 +548,15 @@ verify_key() {
         ssh-keygen -l -f "$keys" >/dev/null 2>&1
 }
 mfa_ready() {
-    local user line users home token owner mode
+    local user line users home token owner mode stack
     # A dedicated, already-enrolled OTP PAM flow is required. Never uncomment,
     # append to, or replace the distribution's common-auth/password controls.
     line=$(awk '$1=="auth" || $1=="-auth" || ($1=="@include" && $2 !~ /^common-(account|password|session)$/) {sub(/[[:space:]]*#.*/,""); print $0}' /etc/pam.d/sshd) || return 1
     [[ $line =~ ^[[:space:]]*auth[[:space:]]+(required|requisite)[[:space:]]+pam_google_authenticator\.so[[:space:]]*$ ]] || return 1
+    for stack in common-account common-password common-session; do
+        [[ -r /etc/pam.d/$stack ]] || return 1
+        if grep -Eq '^[[:space:]]*(-?auth[[:space:]]|@include[[:space:]])' "/etc/pam.d/$stack"; then return 1; fi
+    done
     users=$(sshd -T -C "$ADMIN_CONTEXT" | awk '$1=="allowusers" {for(i=2;i<=NF;i++) print $i}') || return 1
     [[ -n $users ]] && grep -Fxq "$ADMIN" <<< "$users" || return 1
     while read -r user; do
@@ -590,7 +621,7 @@ access_transaction() {
     systemctl is-active --quiet ssh.service && sshd -t && ports=$(live_ports) ||
         { fail 'Cannot verify running SSH service and listeners'; return 1; }
     if [[ $ACCESS == firewall ]]; then
-        have python3 && python3 -c 'import ipaddress,sys; n=ipaddress.ip_network(sys.argv[1],strict=True); assert n.prefixlen and not n.is_multicast' "$SOURCE" &&
+        have python3 && python3 -I -c 'import ipaddress,sys; n=ipaddress.ip_network(sys.argv[1],strict=True); sys.exit(n.prefixlen == 0 or n.is_multicast)' "$SOURCE" &&
             fw_status=$(ufw status) && grep -Fxq 'Status: active' <<< "$fw_status" ||
             { fail 'Select a valid scoped management network and an active UFW'; return 1; }
     else
@@ -647,15 +678,29 @@ confirm_access() {
         local peer port rule_dump
         peer=$(awk '{print $2}' <<< "$SESSION"); peer=${peer%:*}; peer=${peer#[}; peer=${peer%]}
         read -r SOURCE < "$RUN/source" || return 1
-        python3 -c 'import ipaddress,sys; sys.exit(ipaddress.ip_address(sys.argv[1]) not in ipaddress.ip_network(sys.argv[2]))' "$peer" "$SOURCE" ||
+        python3 -I -c 'import ipaddress,sys; a=ipaddress.ip_address(sys.argv[1]); a=getattr(a,"ipv4_mapped",None) or a; sys.exit(a not in ipaddress.ip_network(sys.argv[2]))' "$peer" "$SOURCE" ||
             { fail 'Confirm from inside the allowed management network'; return 1; }
         port=${SESSION%% *}; port=${port##*:}
         rule_dump=$(ufw show added) || return 1
         # UFW may canonicalize /32 and /128 networks to an individual address.
-        grep -F "from ${SOURCE%/*}" <<< "$rule_dump" | grep -E "(port $port( |$)|$port/tcp( |$))" >/dev/null ||
+        python3 -I -c '
+import ipaddress, shlex, sys
+source, port = ipaddress.ip_network(sys.argv[1]), sys.argv[2]
+for line in sys.stdin:
+    fields = shlex.split(line)
+    if fields[:2] != ["ufw", "allow"] or len(fields) != 10:
+        continue
+    pairs = dict(zip(fields[2::2], fields[3::2]))
+    try:
+        match = ipaddress.ip_network(pairs.get("from", "")) == source
+    except ValueError:
+        continue
+    if match and pairs.get("to") == "any" and pairs.get("proto") == "tcp" and pairs.get("port") == port:
+        sys.exit(0)
+sys.exit(1)' "$SOURCE" "$port" <<< "$rule_dump" ||
             { fail 'Cannot verify the new source-specific UFW rule'; return 1; }
     fi
-    disarm_watchdog && touch "$RUN/confirmed" && say "Confirmed administrator access for $RUN_ID"
+    disarm_watchdog && touch "$RUN/confirmed" && rm -f -- "$RUN/in-progress" && say "Confirmed administrator access for $RUN_ID"
 }
 restore_files() {
     local kind path meta uid gid mode copy dir
@@ -681,7 +726,10 @@ restore_files() {
 restore_run() {
     local kind key value enabled active loaded order
     open_run || { fail 'Unknown or unsafe recovery run'; return 1; }
-    [[ ! -e $RUN/restored ]] || { say "Already restored $RUN_ID"; return 0; }
+    [[ ! -e $RUN/restored ]] || { rm -f -- "$RUN/in-progress" && say "Already restored $RUN_ID"; return $?; }
+    if [[ -s $STATE/latest && $(<"$STATE/latest") != "$RUN_ID" ]]; then
+        fail "Restore the newest run first: $(<"$STATE/latest")"; return 1
+    fi
     # Quiesce/disable timers before removing unit files they depend upon.
     order=$(tac "$RUN/runtime") || return 1
     while IFS=$'\t' read -r kind key value; do
@@ -706,7 +754,10 @@ restore_run() {
         esac
     done <<< "$order"
     if [[ -e $RUN/pending ]]; then disarm_watchdog || return 1; fi
-    touch "$RUN/restored" && say "Restored configuration and tracked runtime settings for $RUN_ID"
+    if [[ -s $RUN/previous ]]; then
+        cp -- "$RUN/previous" "$RUN/previous.tmp" && mv -fT "$RUN/previous.tmp" "$STATE/latest" || return 1
+    else rm -f -- "$STATE/latest" || return 1; fi
+    touch "$RUN/restored" && rm -f -- "$RUN/in-progress" && say "Restored configuration and tracked runtime settings for $RUN_ID"
 }
 
 legacy_paths() {
@@ -872,20 +923,22 @@ $legacy"
             restore) restore_run || { fail "Restore incomplete: $RUN_ID"; return 1; }; return 0 ;;
             confirm-access) confirm_access || return 1; return 0 ;;
         esac
-        for pending in "$STATE"/*/pending; do
-            [[ ! -e $pending ]] || { fail "Finish pending access transaction at $pending"; return 1; }
+        for pending in "$STATE"/*/pending "$STATE"/*/in-progress; do
+            [[ ! -e $pending ]] || { fail "Finish or restore pending transaction at $pending"; return 1; }
         done
         case $ACTION in
             access) access_transaction || {
                 if [[ -n $RUN && -e $RUN/pending ]]; then restore_run || fail "Automatic restore incomplete: $RUN_ID"; fi
                 fail 'Access transaction failed'; return 1; } ;;
             install-tools|upgrade) packages || { fail 'Package operation failed'; return 1; } ;;
-            init-aide) init_aide || { fail 'AIDE initialization failed'; return 1; } ;;
+            init-aide) init_aide || { fail 'AIDE initialization failed'; return 1; }
+                [[ -z $RUN ]] || rm -f -- "$RUN/in-progress" || return 1 ;;
             '') new_run || return 1
                 if ! run_controls; then
                     restore_run || fail "Automatic restore incomplete: $RUN_ID"
                     return 1
-                fi ;;
+                fi
+                rm -f -- "$RUN/in-progress" || return 1 ;;
         esac
     fi
     say "RESULT  failures=$FAILURES review=$FINDINGS"
