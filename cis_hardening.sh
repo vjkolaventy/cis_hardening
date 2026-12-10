@@ -899,7 +899,9 @@ plain_ssh_layout() {
             /^[[:space:]]*SSHD_OPTS=/ {
                 sub(/^[[:space:]]*SSHD_OPTS=[[:space:]]*/,""); sub(/[[:space:]]*#.*/,"")
                 gsub(/[[:space:]]/,""); if($0!="" && $0!="\"\"" && $0!="\047\047") bad=1
+                next
             }
+            {bad=1}
             END {exit bad}' /etc/default/ssh || return 1
     fi
     environment=$(systemctl show -p Environment --value ssh.service) || return 1
