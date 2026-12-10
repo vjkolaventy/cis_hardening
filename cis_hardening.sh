@@ -1053,6 +1053,8 @@ age_accounts() {
             finding "$user: inactivity limit would immediately block access; arrange a password change first"; continue
         fi
         if [[ $MODE == apply ]]; then
+            check=$(aging_metadata "$user") || { finding "$user: account changed during inspection; retry dry-run"; continue; }
+            if [[ $check != "$data" ]]; then finding "$user: account or aging fields changed during inspection; retry dry-run"; continue; fi
             if [[ -z $RUN ]]; then new_run || return 1; fi
             record aging "$user" "$uid:$max:90" && chage -M 90 "$user" || return 1
             check=$(aging_metadata "$user") || return 1
