@@ -12,10 +12,10 @@ AUDIT_FILE=/etc/audit/rules.d/50-cis-hardening.rules
 F2B_FILE=/etc/fail2ban/jail.d/90-cis-hardening.local
 PW_FILE=/etc/security/pwquality.conf.d/90-cis-hardening.conf
 APT_FILE=/etc/apt/apt.conf.d/99cis-periodic
-MODE=audit ROLE=server CONTROLS=sysctl,permissions ACCESS= ADMIN= SOURCE= ACTION= RUN_ID=
-ANIMATION=1 INTERACTIVE=0 AUDIT_LOGS= RUN= SPINNER= TMPFILE= FINDINGS=0 FAILURES=0
-OS_ID= OS_SUITE=
-CONTROL_ARG=0 ROLE_ARG=0 MODE_ARG=0 ADMIN_CONTEXT= ACCESS_UNIT=
+MODE=audit ROLE=server CONTROLS=sysctl,permissions ACCESS='' ADMIN='' SOURCE='' ACTION='' RUN_ID=''
+ANIMATION=1 INTERACTIVE=0 AUDIT_LOGS='' RUN='' SPINNER='' TMPFILE='' FINDINGS=0 FAILURES=0
+OS_ID='' OS_SUITE=''
+CONTROL_ARG=0 ROLE_ARG=0 MODE_ARG=0 ADMIN_CONTEXT='' ACCESS_UNIT=''
 
 usage() {
     cat <<'HELP'
@@ -41,9 +41,9 @@ Exit 0 completed, 1 operational failure, 2 invalid request/unsupported host,
 HELP
 }
 
-say() { printf '%s\n' "$*"; }
-finding() { FINDINGS=$((FINDINGS+1)); printf 'REVIEW  %s\n' "$*"; }
-fail() { FAILURES=$((FAILURES+1)); printf 'ERROR   %s\n' "$*" >&2; return 1; }
+say() { stop_animation; printf '%s\n' "$*"; }
+finding() { stop_animation; FINDINGS=$((FINDINGS+1)); printf 'REVIEW  %s\n' "$*"; }
+fail() { stop_animation; FAILURES=$((FAILURES+1)); printf 'ERROR   %s\n' "$*" >&2; return 1; }
 die_usage() { printf 'ERROR   %s\n' "$*" >&2; return 2; }
 have() { command -v "$1" >/dev/null 2>&1; }
 chosen() { [[ ,$CONTROLS, == *,"$1",* ]]; }
@@ -89,7 +89,7 @@ parse() {
         (( CONTROL_ARG == 0 && ROLE_ARG == 0 && INTERACTIVE == 0 )) || { die_usage 'Use a separate operation'; return 2; }
         case $ACTION in
             restore|confirm-access)
-                ((MODE_ARG == 0)) && [[ $RUN_ID =~ ^[0-9]{8}T[0-9]{6}Z-[[:alnum:]]{8}$ ]] ||
+                [[ $MODE_ARG == 0 && $RUN_ID =~ ^[0-9]{8}T[0-9]{6}Z-[[:alnum:]]{8}$ ]] ||
                     { die_usage 'Specify the recorded run ID and no mode'; return 2; } ;;
             *) [[ $MODE == apply || $MODE == dry-run ]] || { die_usage 'Specify --apply or --dry-run'; return 2; } ;;
         esac
@@ -272,8 +272,9 @@ control_sysctl() {
         if [[ $ROLE == server ]]; then
             for family in ipv4 ipv6; do
                 [[ -d /proc/sys/net/$family ]] || continue
-                forwarding=$(sysctl -n "net.$family.conf.all.forwarding") && [[ $forwarding == 0 ]] ||
-                    { fail "Active or unknown $family forwarding; review --role router"; return 1; }
+                if ! forwarding=$(sysctl -n "net.$family.conf.all.forwarding") || [[ $forwarding != 0 ]]; then
+                    fail "Active or unknown $family forwarding; review --role router"; return 1
+                fi
             done
         fi
         while IFS='=' read -r key val; do
@@ -349,7 +350,7 @@ ssh_ports() {
     awk '$1=="port" && $2 ~ /^[0-9]+$/ && $2>0 && $2<=65535 {if(!seen[$2]++) print $2; n++} END {exit !n}' <<< "$effective"
 }
 live_ports() {
-    local ports port listeners socket_list= triggered= socket_ports=
+    local ports port listeners socket_list='' triggered='' socket_ports=''
     ports=$(ssh_ports) && listeners=$(ss -H -ltnp) || return 1
     if systemctl is-active --quiet ssh.socket 2>/dev/null; then
         triggered=$(systemctl show -p Triggers --value ssh.socket) && [[ " $triggered " == *' ssh.service '* ]] || return 1
@@ -372,12 +373,13 @@ audit_rules() {
 }
 control_auditd() {
     local rules loaded status rule path content
-    have auditctl && [[ -d /etc/audit/rules.d ]] || { finding 'Install auditd and review storage capacity'; return 0; }
+    if ! have auditctl || [[ ! -d /etc/audit/rules.d ]]; then finding 'Install auditd and review storage capacity'; return 0; fi
     systemctl is-enabled --quiet auditd.service || finding 'Enable auditd at boot after reviewing local policy'
     systemctl is-active --quiet auditd.service || { finding 'auditd.service needs activation'; return 0; }
     rules=$(audit_rules) && [[ -n $rules ]] || return 1
-    status=$(auditctl -s 2>/dev/null) && loaded=$(auditctl -l 2>/dev/null) ||
-        { finding 'Kernel audit status requires audit privileges'; return 0; }
+    if ! status=$(auditctl -s 2>/dev/null) || ! loaded=$(auditctl -l 2>/dev/null); then
+        finding 'Kernel audit status requires audit privileges'; return 0
+    fi
     if ! grep -Eq '^enabled [12]$' <<< "$status"; then finding 'Kernel auditing disabled'; return 0; fi
     if [[ $MODE == apply ]]; then
         write_config "$AUDIT_FILE" 640 "$rules" || return 1
@@ -407,7 +409,7 @@ control_auditd() {
 }
 control_fail2ban() {
     local ports joined config actual
-    have fail2ban-client && [[ -d /etc/fail2ban/jail.d ]] || { finding 'Fail2ban unavailable'; return 0; }
+    if ! have fail2ban-client || [[ ! -d /etc/fail2ban/jail.d ]]; then finding 'Fail2ban unavailable'; return 0; fi
     ports=$(live_ports) || { finding 'Fail2ban requires verified sshd listeners (socket activation needs manual review)'; return 0; }
     joined=$(paste -sd, <<< "$ports") || return 1
     if [[ $MODE == apply ]]; then
@@ -426,8 +428,9 @@ port = $joined"
     say "JAIL    $actual"
 }
 control_pwquality() {
-    have pwscore && [[ -d /etc/security/pwquality.conf.d ]] ||
-        { finding 'Install libpam-pwquality and libpwquality-tools'; return 0; }
+    if ! have pwscore || [[ ! -d /etc/security/pwquality.conf.d ]]; then
+        finding 'Install libpam-pwquality and libpwquality-tools'; return 0
+    fi
     if ! grep -Eq '^[[:space:]]*password[[:space:]]+(requisite|required)[[:space:]]+pam_pwquality\.so([[:space:]]|$)' /etc/pam.d/common-password; then
         finding 'Activate Debian pwquality profile with pam-auth-update and verify control order'; return 0
     fi
@@ -500,8 +503,16 @@ control_aide() {
     if [[ ! -s /var/lib/aide/aide.db && ! -s /var/lib/aide/aide.db.gz ]]; then
         finding 'No default AIDE baseline. Establish trusted state before --apply --init-aide'; return 0
     fi
-    if [[ $MODE == apply ]]; then track_timer "$timer" || return 1; fi
-    active_timer "$timer" || finding "Verify packaged AIDE schedule ($timer)"
+    if [[ $(systemctl show -p LoadState --value "$timer" 2>/dev/null) == loaded ]]; then
+        if [[ $MODE == apply ]]; then track_timer "$timer" || return 1; fi
+        active_timer "$timer" || finding "Verify packaged AIDE schedule ($timer)"
+    elif [[ -x /etc/cron.daily/aide ]] && systemctl is-active --quiet cron.service; then
+        if grep -Eq "^[[:space:]]*CRON_DAILY_RUN=['\"]?(no|false|0)" /etc/default/aide; then
+            finding 'Packaged AIDE cron check is disabled in /etc/default/aide'
+        elif run-parts --test /etc/cron.daily | grep -Fx '/etc/cron.daily/aide' >/dev/null; then
+            say 'AIDE    Packaged daily cron check is eligible to run'
+        else finding 'AIDE daily cron entry is not eligible to run'; fi
+    else finding 'Verify packaged AIDE cron or timer schedule'; fi
 }
 
 # Identify the actual TCP connection held by an sshd ancestor, independent of
@@ -579,9 +590,16 @@ arm_watchdog() {
     {
         printf '%s\n' '#!/bin/bash' 'PATH=/usr/sbin:/usr/bin:/sbin:/bin' 'export PATH LC_ALL=C' 'umask 077' 'set -o pipefail'
         declare -p STATE RUN_ID SYS_FILE SSH_FILE AUDIT_FILE F2B_FILE PW_FILE APT_FILE
-        declare -f say fail trusted_dir allowed_path secure_state open_run watchdog_paths disarm_watchdog restore_files restore_run
-        printf '%s\n' 'TMPFILE= FAILURES=0' 'trap '\''[[ -z $TMPFILE ]] || rm -f -- "$TMPFILE"'\'' EXIT' \
-            'secure_state && open_run || exit 1' '[[ -e $RUN/pending ]] || exit 0' 'restore_run'
+        declare -f say fail stop_animation trusted_dir allowed_path secure_state open_run watchdog_paths disarm_watchdog restore_files restore_run
+        cat <<'RECOVERY'
+TMPFILE=''
+SPINNER=''
+FAILURES=0
+trap '[[ -z $TMPFILE ]] || rm -f -- "$TMPFILE"' EXIT
+secure_state && open_run || exit 1
+[[ -e $RUN/pending ]] || exit 0
+restore_run
+RECOVERY
     } > "$RUN/revert.sh" && chmod 700 "$RUN/revert.sh" || return 1
     cat > "$RUN/watchdog.service" <<EOF
 [Unit]
@@ -618,12 +636,14 @@ disarm_watchdog() {
 access_transaction() {
     local ports port content auth config old_sessions fw_status line
     admin_session || { fail 'Use sudo from a real SSH session of the named member of sudo'; return 1; }
-    systemctl is-active --quiet ssh.service && sshd -t && ports=$(live_ports) ||
-        { fail 'Cannot verify running SSH service and listeners'; return 1; }
+    if ! systemctl is-active --quiet ssh.service || ! sshd -t || ! ports=$(live_ports); then
+        fail 'Cannot verify running SSH service and listeners'; return 1
+    fi
     if [[ $ACCESS == firewall ]]; then
-        have python3 && python3 -I -c 'import ipaddress,sys; n=ipaddress.ip_network(sys.argv[1],strict=True); sys.exit(n.prefixlen == 0 or n.is_multicast)' "$SOURCE" &&
-            fw_status=$(ufw status) && grep -Fxq 'Status: active' <<< "$fw_status" ||
-            { fail 'Select a valid scoped management network and an active UFW'; return 1; }
+        if ! have python3 || ! python3 -I -c 'import ipaddress,sys; n=ipaddress.ip_network(sys.argv[1],strict=True); sys.exit(n.prefixlen == 0 or n.is_multicast)' "$SOURCE" ||
+            ! fw_status=$(ufw status) || ! grep -Fxq 'Status: active' <<< "$fw_status"; then
+            fail 'Select a valid scoped management network and an active UFW'; return 1
+        fi
     else
         verify_key "$ADMIN" || { fail 'Cannot verify standard administrator authorized_keys'; return 1; }
         [[ -d /etc/ssh/sshd_config.d ]] || return 1
@@ -671,8 +691,9 @@ open_run() {
     trusted_dir "$RUN" && [[ $(stat -c %a "$RUN") == 700 && -f $RUN/manifest && ! -L $RUN/manifest && -f $RUN/runtime && ! -L $RUN/runtime ]]
 }
 confirm_access() {
-    open_run && [[ -f $RUN/pending && -f $RUN/ready ]] && read -r ADMIN < "$RUN/admin" &&
-        admin_session || { fail 'Confirmation requires the staged administrator and a real SSH connection'; return 1; }
+    if ! open_run || [[ ! -f $RUN/pending || ! -f $RUN/ready ]] || ! read -r ADMIN < "$RUN/admin" || ! admin_session; then
+        fail 'Confirmation requires the staged administrator and a real SSH connection'; return 1
+    fi
     if grep -Fxq "$SESSION" "$RUN/existing-sessions"; then fail 'Open a new TCP connection, disabling SSH multiplexing'; return 1; fi
     if [[ $(<"$RUN/access") == firewall ]]; then
         local peer port rule_dump
@@ -749,6 +770,7 @@ restore_run() {
             reload) case $key in ssh) sshd -t && systemctl reload ssh.service || return 1 ;;
                 ufw) ufw reload || return 1 ;; fail2ban) fail2ban-client -t && fail2ban-client reload || return 1 ;;
                 auditd) auditctl --signal reload || return 1 ;; *) return 1 ;; esac ;;
+            baseline) say "Preserved integrity database $key; manage it separately from host configuration" ;;
             ''|timer) ;;
             *) return 1 ;;
         esac
@@ -846,12 +868,12 @@ packages() {
     else args=(--with-new-pkgs upgrade); fi
     [[ -t 0 && -t 1 ]] || { fail 'Package transactions require an interactive terminal'; return 1; }
     printf 'Refresh APT indices and simulate the package transaction? [y/N] '
-    read -r reply && [[ $reply == y || $reply == Y ]] || { say 'Cancelled'; return 0; }
+    if ! read -r reply || [[ $reply != y && $reply != Y ]]; then say 'Cancelled'; return 0; fi
     apt-get update || return 1
     plan=$(apt-get --simulate --no-remove "${args[@]}") || return 1
     say "$plan"
     printf 'Apply this package transaction? Configuration restore does not undo packages. [y/N] '
-    read -r reply && [[ $reply == y || $reply == Y ]] || { say 'Cancelled'; return 0; }
+    if ! read -r reply || [[ $reply != y && $reply != Y ]]; then say 'Cancelled'; return 0; fi
     apt-get --no-remove "${args[@]}" || return 1
     plan=$(dpkg --audit) || return 1
     if [[ -n $plan ]]; then finding "Incomplete package state: $plan"; fi
@@ -865,11 +887,11 @@ packages() {
 }
 init_aide() {
     local p baseline=/var/lib/aide/aide.db output=/var/lib/aide/aide.db.new
-    have aideinit && trusted_dir /var/lib/aide || { finding 'Install and configure Debian AIDE tooling first'; return 0; }
+    if ! have aideinit || ! trusted_dir /var/lib/aide; then finding 'Install and configure packaged AIDE tooling first'; return 0; fi
     for p in "$baseline" "$output" "$baseline.gz" "$output.gz"; do
         [[ ! -e $p && ! -L $p ]] || { fail "Existing AIDE file $p; initialization refused"; return 1; }
     done
-    new_run && snapshot file "$baseline" && snapshot file "$output" || return 1
+    new_run && record baseline "$baseline" initialized || return 1
     # Pass canonical database/output explicitly. Never force replacement of an existing database.
     aideinit -d "$baseline" -o "$output" || return 1
     if [[ ! -s $baseline && -s $output && ! -L $output ]]; then
@@ -877,14 +899,16 @@ init_aide() {
     fi
     [[ -s $baseline && ! -L $baseline ]] || return 1
     say "Initialized $baseline. Preserve an independently protected copy."
-    if ! active_timer dailyaidecheck.timer; then finding 'Select --apply --controls aide after approving the baseline'; fi
+    finding 'Verify the packaged cron or timer schedule with --apply --controls aide after approving the baseline'
 }
 run_controls() {
     local name
     for name in sysctl permissions auditd fail2ban pwquality updates clamav aide; do
         if [[ $MODE == apply ]] && ! chosen "$name"; then continue; fi
         say "CHECK   $name"
+        if [[ $MODE != apply ]]; then start_animation "Checking $name"; fi
         "control_$name" || { fail "$name inspection or configuration failed"; return 1; }
+        stop_animation
     done
 }
 main() {
