@@ -409,6 +409,12 @@ control_auditd() {
 }
 control_fail2ban() {
     local ports joined config actual action property verified=0
+    if systemctl is-active --quiet crowdsec.service 2>/dev/null; then
+        finding 'Host CrowdSec is active. Verify SSH log acquisition, decisions and the firewall remediation component with cscli bouncers list'
+        if [[ $MODE == apply ]]; then return 0; fi
+    elif have cscli; then
+        finding 'CrowdSec CLI detected; verify the host agent and firewall remediation component'
+    fi
     if ! have fail2ban-client || [[ ! -d /etc/fail2ban/jail.d ]]; then finding 'Fail2ban unavailable'; return 0; fi
     ports=$(live_ports) || { finding 'Fail2ban requires verified sshd listeners (socket activation needs manual review)'; return 0; }
     joined=$(paste -sd, <<< "$ports") || return 1
@@ -883,9 +889,12 @@ packages() {
     local -a args
     local reply plan
     if [[ $ACTION == install-tools ]]; then
-        args=(install --no-install-recommends auditd fail2ban python3-systemd aide aide-common
+        args=(install --no-install-recommends auditd needrestart aide aide-common
             clamav clamav-freshclam apparmor apparmor-utils unattended-upgrades
             libpam-pwquality libpwquality-tools lynis)
+        if systemctl is-active --quiet crowdsec.service 2>/dev/null; then
+            finding 'Keeping the active host CrowdSec deployment. Verify SSH collection and the firewall remediation component'
+        else args+=(fail2ban python3-systemd); fi
         if [[ $OS_ID == debian ]]; then args+=(debian-security-support); fi
     else args=(--with-new-pkgs upgrade); fi
     [[ -t 0 && -t 1 ]] || { fail 'Package transactions require an interactive terminal'; return 1; }
