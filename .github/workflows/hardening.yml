@@ -1,4 +1,4 @@
-name: Debian hardening checks
+name: Linux hardening checks
 
 on:
   push:
@@ -20,20 +20,25 @@ jobs:
         run: |
           for file in cis_hardening.sh tests/*.sh; do
             bash -n "$file"
-            shellcheck "$file"
+            shellcheck -x -P . "$file"
           done
 
-  debian:
-    name: Debian ${{ matrix.release }} regression tests
+  linux:
+    name: ${{ matrix.image }} regression tests
     timeout-minutes: 10
     runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
       matrix:
-        release: [bookworm, trixie]
+        image:
+          - 'debian:bookworm-slim'
+          - 'debian:trixie-slim'
+          - 'ubuntu:22.04'
+          - 'ubuntu:24.04'
+          - 'ubuntu:26.04'
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           persist-credentials: false
-      - name: Test in an isolated Debian container
-        run: bash tests/test-cli.sh "debian:${{ matrix.release }}-slim"
+      - name: Test in an isolated Linux container
+        run: bash tests/test-cli.sh "${{ matrix.image }}"
