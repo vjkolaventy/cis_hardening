@@ -1,0 +1,39 @@
+name: Debian hardening checks
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  shell:
+    name: Shell syntax and ShellCheck
+    timeout-minutes: 10
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Check Bash files
+        run: |
+          for file in cis_hardening.sh tests/*.sh; do
+            bash -n "$file"
+            shellcheck "$file"
+          done
+
+  debian:
+    name: Debian ${{ matrix.release }} regression tests
+    timeout-minutes: 10
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        release: [bookworm, trixie]
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Test in an isolated Debian container
+        run: bash tests/test-cli.sh "debian:${{ matrix.release }}-slim"
