@@ -455,6 +455,19 @@ control_pwquality() {
     if ! grep -Eq '^[[:space:]]*password[[:space:]]+(requisite|required)[[:space:]]+pam_pwquality\.so([[:space:]]|$)' /etc/pam.d/common-password; then
         finding 'Activate Debian pwquality profile with pam-auth-update and verify control order'; return 0
     fi
+    # PAM module arguments can override libpwquality configuration, whereas
+    # pwscore exercises the library only. Preserve the host's PAM stack.
+    if awk '
+        /^[[:space:]]*password[[:space:]]/ {
+            opts=0
+            for (i=1; i<=NF; i++) {
+                if ($i ~ /^#/) break
+                if (opts && $i !~ /^(retry=[0-9]+|debug|use_authtok|try_first_pass|use_first_pass)$/) found=1
+                if ($i ~ /(^|\/)pam_pwquality\.so$/) opts=1
+            }
+        } END {exit !found}' /etc/pam.d/common-password; then
+        finding 'PAM pwquality arguments may override or limit library policy. Verify the active account password-change path'
+    fi
     verify_password_checker || return 1
     if [[ $MODE == apply ]]; then
         write_config "$PW_FILE" 644 'minlen = 14
