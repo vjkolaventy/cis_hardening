@@ -3,7 +3,7 @@
 set -euo pipefail
 
 [[ -e /.dockerenv ]] || { echo 'test-controls.sh requires its Docker fixture' >&2; exit 2; }
-for dir in /fixtures /etc/sysctl.d; do
+for dir in /fixtures /etc/sysctl.d /etc/systemd/system; do
     [[ $(stat -f -c %T "$dir") == tmpfs ]] || { echo "Missing tmpfs at $dir" >&2; exit 2; }
 done
 
@@ -114,3 +114,67 @@ if sysctl_settings | grep -E 'rp_filter|forwarding|ip_forward|accept_redirects|s
     die 'router profile touches forwarding, reverse-path filtering or redirect settings'
 fi
 printf 'ok - local SSH listener verification and router role settings\n'
+
+# Socket activation may listen on a different port from the sshd defaults.
+systemctl() {
+    case "$*" in
+        'is-active --quiet ssh.socket') return 0 ;;
+        'show -p Triggers --value ssh.socket') echo ssh.service ;;
+        'show -p Listen --value ssh.socket') echo '[::]:2204 (Stream)' ;;
+        *) return 1 ;;
+    esac
+}
+ss() { printf 'LISTEN 0 128 [::]:2204 [::]:* users:(("systemd",pid=1,fd=4))\n'; }
+[[ $(live_ports) == 2204 ]] || die 'socket-activated SSH port not verified'
+ss() { printf 'LISTEN 0 128 [::]:2204 [::]:* users:(("other",pid=18,fd=4))\n'; }
+if live_ports >/dev/null 2>&1; then die 'unrelated listener accepted as ssh.socket'; fi
+
+# Start the generated watchdog while confirmation holds the real flock. Only
+# the external service manager and the two SSH session identities are simulated.
+systemctl() {
+    case $1 in
+        daemon-reload|enable|disable|is-active|is-enabled) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+STATE=/fixtures/access
+umask 077
+secure_state
+new_run
+arm_watchdog
+exec 9<&-
+printf 'operator\n' > "$RUN/admin"
+printf 'ssh\n' > "$RUN/access"
+old_session='192.0.2.10:2222 192.0.2.20:40123'
+new_session='192.0.2.10:2222 192.0.2.20:40321'
+printf '%s\n' "$old_session" > "$RUN/existing-sessions"
+proof_user=operator
+proof_session=$old_session
+admin_session() {
+    [[ $proof_user == "$ADMIN" ]] || return 1
+    SESSION=$proof_session
+}
+expect_failure --confirm-access "$RUN_ID"
+touch "$RUN/ready"
+expect_failure --confirm-access "$RUN_ID"
+proof_user=another
+proof_session=$new_session
+expect_failure --confirm-access "$RUN_ID"
+[[ -f $RUN/pending && ! -e $RUN/confirmed ]] || die 'failed proof disarmed recovery'
+proof_user=operator
+secure_state
+(
+    exec 9<&-
+    exec bash "$RUN/revert.sh"
+) &
+watchdog_pid=$!
+sleep 0.2
+kill -0 "$watchdog_pid" || die 'watchdog did not wait for transaction lock'
+confirm_access
+exec 9<&-
+wait "$watchdog_pid" || die 'waiting watchdog did not exit after confirmation'
+[[ -f $RUN/confirmed && ! -e $RUN/pending && ! -e $RUN/restored ]] ||
+    die 'waiting watchdog rolled back an accepted connection'
+[[ ! -e /etc/systemd/system/$ACCESS_UNIT.timer && ! -e /etc/systemd/system/$ACCESS_UNIT.service ]] ||
+    die 'confirmation retained watchdog units'
+printf 'ok - socket activation, second-connection proof and queued watchdog cancellation\n'
