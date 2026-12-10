@@ -91,5 +91,6 @@ check 'terminal opt-out' 0 --tty --env NO_COLOR=1 "${unprivileged[@]}" "$image" 
 check 'isolated transaction and policy fixtures' 0 \
     --tmpfs /fixtures:rw,nodev,nosuid,noexec,mode=0700 \
     --tmpfs /etc/sysctl.d:rw,nodev,nosuid,noexec,mode=0755 \
+    --tmpfs /etc/systemd/system:rw,nodev,nosuid,noexec,mode=0755 \
     "$image" bash /src/tests/test-controls.sh
 cat "$out"
