@@ -31,6 +31,21 @@ Access changes are separate from the host controls and require `--apply`, a non-
 
 Confirm a pending access change from a new TCP session using the same sudo administrator. For a firewall access change, that session must originate within the exact allowed CIDR, and the script verifies a matching source-specific UFW rule for its SSH port. Otherwise, the watchdog attempts to restore the tracked configuration after five minutes. It does not reboot the host. A manual `--restore RUN_ID` restores files and runtime state recorded for that v2 run, newest run first. Recovery is retryable if interrupted. It is not a system snapshot and cannot reverse package transactions, undo out-of-band changes, restore untracked state, or guarantee recovery from storage failure, power loss, or a broken boot. An interrupted in-progress host transaction blocks new apply operations until it is completed or restored. Preserve a console path and tested backups. Validate SSH key-only and MFA operations in the target VM's actual network path, PAM stack, enrolled-account set, and hypervisor/cloud firewall setup. The watchdog is not a substitute for VM console recovery. Package-maintainer reboot requests are reported for an operator to schedule; the script does not reboot.
 
+## Optional 90-day password maximum age
+
+This is a separate, opt-in operation; it is never part of the default controls or applied to every account. Review named accounts first with a read-only dry-run:
+
+```bash
+sudo ./cis_hardening.sh --dry-run --password-expiry-days 90 --users alice,bob
+sudo ./cis_hardening.sh --apply --password-expiry-days 90 --users alice,bob
+```
+
+The account list is an operator attestation that each named user has no MFA on upstream or uninspected sign-in paths, such as a VPN, identity provider, or desktop login. The script can classify only supported local SSH/PAM configuration. It changes the maximum password age only for eligible local human accounts whose recognized SSH/PAM path is plain password authentication. It does not set an account-wide policy or change password hashes or last-change dates.
+
+Required, verified SSH OTP MFA accounts are exempt. Key-only accounts and locked, system, or already-expired accounts are skipped. Accounts with custom or conditional authentication, unknown MFA state, unsupported account metadata, unset/forced-change dates, or a minimum-age policy above 90 days are left unchanged and reported for review. Existing limits of 90 days or less are preserved. For an older password, the script warns that it may be due immediately; if the inactivity setting would immediately block access after expiry, it leaves the limit unchanged for review. PAM module arguments that override policy also require an operator check.
+
+Apply uses `chage -M 90` and verifies that the UID and last-change date remain unchanged. Recovery restores only the prior maximum-age value when the account UID still matches and the current maximum is still 90; it refuses independently changed state. It never restores a password hash or last-change date. Confirm account access and coordinate a password-change notice before applying this policy.
+
 ## Package and baseline operations
 
 - `--apply --install-tools` refreshes APT indexes, shows an APT simulation, then requires interactive approval before installation. APT is invoked with package removals disabled. The minimal set supports the listed host controls: auditd, needrestart, AIDE, ClamAV, AppArmor utilities, unattended-upgrades, CrackLib runtime and wordlist, password-quality tools, and Lynis; Debian also adds its package-support inventory tool. Fail2ban and its systemd integration are added unless the CrowdSec firewall bouncer is already active. No external package repository or install script is added.
