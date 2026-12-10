@@ -4,8 +4,8 @@ set -euo pipefail
 [[ -f /.dockerenv ]] || { echo 'Run in a disposable package container' >&2; exit 2; }
 export DEBIAN_FRONTEND=noninteractive LC_ALL=C
 apt-get update -qq
-apt-get install -y -qq --no-install-recommends aide aide-common libpam-pwquality libpwquality-tools
-dpkg-query -W aide aide-common libpam-pwquality libpwquality-tools
+apt-get install -y -qq --no-install-recommends aide aide-common libpam-pwquality libpwquality-tools cracklib-runtime wamerican
+dpkg-query -W aide aide-common libpam-pwquality libpwquality-tools cracklib-runtime wamerican
 
 help=$(aideinit -h 2>&1) || { printf '%s\n' "$help" >&2; exit 1; }
 for opt in -d -o; do
@@ -24,6 +24,6 @@ else
 fi
 dpkg-query -L libpam-pwquality | grep -E '/pam_pwquality\.so$' >/dev/null
 if printf 'xyz\n' | pwscore >/dev/null 2>&1; then echo 'pwscore accepted a three-character password' >&2; exit 1; fi
-score=$(printf 'C4thedral-window.Pacific83\n' | pwscore)
+score=$(printf 'K89#qlGp+9rwY4nv_Bx2\n' | pwscore)
 [[ $score =~ ^[0-9]+$ ]] || { echo 'pwscore did not return a numeric quality score' >&2; exit 1; }
 echo 'ok - installed AIDE options, package schedule, PAM module and pwscore'
