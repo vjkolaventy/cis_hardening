@@ -2,7 +2,7 @@
 # Run from a Linux host with Docker. The hardening script runs only in containers.
 set -euo pipefail
 
-image=${1:?usage: bash tests/test-cli.sh DEBIAN_IMAGE}
+image=${1:?usage: bash tests/test-cli.sh LINUX_IMAGE}
 repo=$(cd -- "$(dirname -- "$0")/.." && pwd -P)
 tmp=$(mktemp -d)
 trap 'rm -rf -- "$tmp"' EXIT
@@ -55,19 +55,41 @@ plain_output
 check 'unknown option' 2 "${unprivileged[@]}" "${cli[@]}" --unknown-option
 check 'unknown control' 2 "${unprivileged[@]}" "${cli[@]}" --dry-run --controls bogus
 check 'unknown role' 2 "${unprivileged[@]}" "${cli[@]}" --dry-run --role bogus
-check 'unprivileged dry run on a read-only system' 0 "${unprivileged[@]}" "${cli[@]}" --dry-run
+check 'unprivileged dry run on a read-only system' 3 "${unprivileged[@]}" "${cli[@]}" --dry-run
+contains 'PLAN '
 plain_output
-check 'root dry run on a read-only system' 0 "${cli[@]}" --dry-run
+check 'default audited state reports outstanding reviews' 3 "${unprivileged[@]}" "${cli[@]}"
+contains REVIEW
 plain_output
-check 'disabled interactive animation' 0 --tty "${unprivileged[@]}" "${cli[@]}" --dry-run --no-animation
+check 'apply preflight refuses a container' 2 "${cli[@]}" --apply --controls permissions
+check 'root dry run on a read-only system' 3 "${cli[@]}" --dry-run
+plain_output
+check 'disabled interactive animation' 3 --tty "${unprivileged[@]}" "${cli[@]}" --dry-run --no-animation
 if LC_ALL=C grep -Eq $'\033\\[([?]25[hl]|[012]?K)' "$out"; then
     printf 'Found cursor or erase-line animation with --no-animation\n' >&2
     exit 1
 fi
 
-printf 'ID=ubuntu\nVERSION_ID=24.04\n' > "$tmp/os-release"
-check 'Ubuntu is rejected' 2 "${unprivileged[@]}" \
+printf 'ID=fedora\nVERSION_ID=42\n' > "$tmp/os-release"
+check 'Fedora is rejected' 2 "${unprivileged[@]}" \
     --mount "type=bind,src=$tmp/os-release,dst=/etc/os-release,readonly" "${cli[@]}" --dry-run
 printf 'ID=debian\nVERSION_ID=11\n' > "$tmp/os-release"
 check 'Debian 11 is rejected' 2 "${unprivileged[@]}" \
     --mount "type=bind,src=$tmp/os-release,dst=/etc/os-release,readonly" "${cli[@]}" --dry-run
+printf 'ID=ubuntu\nVERSION_ID=20.04\n' > "$tmp/os-release"
+check 'Ubuntu 20.04 is rejected' 2 "${unprivileged[@]}" \
+    --mount "type=bind,src=$tmp/os-release,dst=/etc/os-release,readonly" "${cli[@]}" --dry-run
+
+animate='source /src/cis_hardening.sh; start_animation Testing; sleep 0.3; stop_animation'
+check 'spinner on interactive terminal' 0 --tty "${unprivileged[@]}" "$image" bash -c "$animate"
+contains $'\033[2K'
+check 'plain redirected spinner' 0 "${unprivileged[@]}" "$image" bash -c "$animate"
+[[ ! -s $out ]] || { echo 'Spinner output on redirected streams' >&2; exit 1; }
+check 'terminal opt-out' 0 --tty --env NO_COLOR=1 "${unprivileged[@]}" "$image" bash -c "$animate"
+[[ ! -s $out ]] || { echo 'Spinner output with NO_COLOR' >&2; exit 1; }
+
+check 'isolated transaction and policy fixtures' 0 \
+    --tmpfs /fixtures:rw,nodev,nosuid,noexec,mode=0700 \
+    --tmpfs /etc/sysctl.d:rw,nodev,nosuid,noexec,mode=0755 \
+    "$image" bash /src/tests/test-controls.sh
+cat "$out"
