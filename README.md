@@ -61,7 +61,7 @@ To restore tracked configuration and runtime settings from a completed or pendin
 sudo ./cis_hardening.sh --restore RUN_ID
 ```
 
-Recovery is limited to the state recorded for that v2 run; it is not a system snapshot. It does not roll back installed or upgraded packages, remove a trusted AIDE baseline, or undo changes made outside the run. Retain console access and backups. Review the recovery limits in the security controls guide before applying changes.
+Recovery is limited to the state recorded for that v2 run; it is not a system snapshot. It does not roll back installed or upgraded packages or undo changes made outside the run. A baseline created by `--init-aide` is tracked and removed by restoring that same run; initialization refuses to overwrite an existing baseline. Retain console access and backups. Review the recovery limits in the security controls guide before applying changes.
 
 MFA mode requires an already configured and tested OTP-only PAM authentication stack and enrolled keys for every permitted SSH account. The script does not enroll OTP devices. The key-only SSH policy can interrupt automation or accounts that rely on passwords; verify an existing administrator public key first.
 
@@ -77,7 +77,7 @@ sudo ./cis_hardening.sh --apply --init-aide
 
 Package operations show an APT simulation and require interactive approval before making package changes. Package install/upgrade transactions have no package rollback. The optional upgrade can affect application dependencies and availability; coordinate it with the service owner and vendor maintenance guidance.
 
-AIDE initialization creates an integrity baseline. Run it only after establishing that the host is in a trusted state. The baseline itself is not rolled back by configuration recovery. ClamAV scheduling records results in the system journal; delivery to a monitored destination must be configured separately.
+AIDE initialization creates an integrity baseline. Run it only after establishing that the host is in a trusted state. A baseline created by that operation is tracked for removal by restoring that same run; initialization refuses to replace an existing baseline. ClamAV scheduling records results in the system journal; delivery to a monitored destination must be configured separately.
 
 ## Terminal behavior
 
