@@ -95,6 +95,15 @@ The v2 audit identifies known v1 configuration files and managed blocks. Apply r
 
 The controls are a limited host-hardening aid, not a complete CIS Benchmark implementation, compliance certification, or substitute for a security assessment. The operator remains responsible for validating applicability, exceptions, service behavior, and residual findings.
 
+## References
+
+Use the benchmark edition and profile that apply to the host. These references provide the full guidance; this script does not implement or certify every item:
+
+- [CIS Debian Linux Benchmark](https://www.cisecurity.org/benchmark/debian_linux) and [CIS Ubuntu Linux Benchmark](https://www.cisecurity.org/benchmark/ubuntu_linux)
+- [Debian release lifecycle](https://www.debian.org/releases/), [Debian Security FAQ](https://www.debian.org/security/faq.en.html), and [Debian Security Tracker](https://security-tracker.debian.org/tracker/)
+- [Ubuntu release cycle](https://ubuntu.com/about/release-cycle) and [Ubuntu ESM](https://ubuntu.com/security/esm)
+- [MongoDB security checklist](https://www.mongodb.com/docs/manual/administration/security-checklist/)
+
 ## Command reference
 
 ```
