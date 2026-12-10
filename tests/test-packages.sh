@@ -2,9 +2,7 @@
 # This job inspects the packages supplied by the selected distribution.
 set -euo pipefail
 [[ -f /.dockerenv ]] || { echo 'Run in a disposable package container' >&2; exit 2; }
-export DEBIAN_FRONTEND=noninteractive LC_ALL=C
-apt-get update -qq
-apt-get install -y -qq --no-install-recommends aide aide-common libpam-pwquality libpwquality-tools cracklib-runtime wamerican
+export LC_ALL=C
 dpkg-query -W aide aide-common libpam-pwquality libpwquality-tools cracklib-runtime wamerican
 
 help=$(aideinit -h 2>&1) || { printf '%s\n' "$help" >&2; exit 1; }
