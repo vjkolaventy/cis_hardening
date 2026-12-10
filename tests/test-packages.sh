@@ -24,6 +24,10 @@ else
 fi
 dpkg-query -L libpam-pwquality | grep -E '/pam_pwquality\.so$' >/dev/null
 if printf 'xyz\n' | pwscore >/dev/null 2>&1; then echo 'pwscore accepted a three-character password' >&2; exit 1; fi
-score=$(printf 'K89#qlGp+9rwY4nv_Bx2\n' | pwscore)
-[[ $score =~ ^[0-9]+$ ]] || { echo 'pwscore did not return a numeric quality score' >&2; exit 1; }
+# shellcheck source=cis_hardening.sh
+source /src/cis_hardening.sh
+verify_password_checker
+# An unavailable dictionary must prevent the shipped checker from approving PAM.
+printf 'dictpath = /missing-ci-dictionary\n' >> /etc/security/pwquality.conf
+if verify_password_checker >/dev/null 2>&1; then echo 'Missing dictionary accepted' >&2; exit 1; fi
 echo 'ok - installed AIDE options, package schedule, PAM module and pwscore'
