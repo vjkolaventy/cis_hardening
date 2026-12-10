@@ -1,86 +1,113 @@
-<table width="100%" border="0" cell-spacing="0" cellpadding="10" align="center" bgcolor="#FFFFFF" style="border: none;">
-  <tr align="center" bgcolor="#FFFFFF"><td colspan="3"><img align="center" src="https://github.com/user-attachments/assets/c469f501-b62c-4b0d-b46f-590dd4eab013" /></td></tr>
-  <tr align="center" bgcolor="#FFFFFF">
-    <td><img src="https://komarev.com/ghpvc/?username=vjkolaventy&label=+++Views:&color=orange&style=flat" alt="views" /></td>
-    <td><img src="https://img.shields.io/badge/%20%20Version-v1.0-green&style=flat" /></td>
-    <td><img src="https://img.shields.io/badge/License-GPLv3-blue.svg" /></td>
-  </tr>
-  <tr align="center">
-    <td><img src="https://img.shields.io/badge/bash_script-%23121011.svg?style=for-the-badge&logo=gnu-bash&logoColor=white" /></td>
-    <td><img src="https://img.shields.io/badge/Debian-D70A53?style=for-the-badge&logo=debian&logoColor=white" /></td>
-    <td><img src="https://img.shields.io/badge/Ubuntu-E95420?style=for-the-badge&logo=ubuntu&logoColor=white" /></td>
-  </tr>
-  <tr><td colspan="3">
-<h3 align="center">CIS HARDENING SCRIPT FOR DEBIAN >= 12 AND UBUNTU >= 18.04</h3>
-<p style="text-align: justify;">This is a bash script inspired from <a href="https://github.com/ovh/debian-cis">CIS Debian 11/12 Hardening"</a> and <a href="https://github.com/captainzero93/security_harden_linux">Ubuntu / Debian Linux Security Hardening Scripts</a>. This script will help you to do the following:
-  <ul>
-    <li>Remove unnecessary packages installed by default</li>
-    <li>Disable unused modules loaded by default</li>
-    <li>Disable IPV6</li>
-    <li>Disable USB Devices & Storage</li>
-    <li>Configure kernel hardening settings</li>
-    <li>Configure hardening settings to SSHD</li>
-    <li>Setup and configure UFW firewall</li>
-    <li>Setup ClamAV antivirus</li>
-    <li>Setup and configure Apparmor</li>
-    <li>Setup Chrony to synchronise system time</li>
-    <li>Setup Advanced Intrusion Detection Environment (AIDE)</li>
-    <li>Setup Auditd for monitoring & logging security events</li>
-    <li>Setup Rkhunter for rootkit scanning</li>
-    <li>Apply recommended file & directory permissions</li>
-    <li>Disable root login for enhanced security</li>
-    <li>Disable root login for enhanced security</li>
-    <li>Limit su (superuser) to wheel members</li>
-    <li>Setup pw_quality to enforce strong passwords</li>
-    <li>Secure system boot settings</li>
-    <li>Setup Google 2FA authentication</li>
-    <li>Enable automatic updates</li>
-    <li>Setup Lynis for security auditing & vulnerbility detection</li>
-  </ul>
-</p>
+# Aureum CIS Hardening
 
-#### HARDENING TIPS
-My personal preference is Debian netinst distribution. Install the server with just Openssh-server. Create partitions with the following options for better hardening. (&check;=apply &cross;=dont apply) 
+[![License: GPLv3](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
 
-<table>
-  <tr><th>Partition</th><th colspan="3" align="center">Options</th></tr>
-  <tr><td></td><td align="center">nodev</td><td align="center">noexec</td><td align="center">nosuid</td></tr>
-  <tr><td>/</td><td align="center">&check;</td><td align="center">&cross;</td><td align="center">&cross;</td></tr>
-  <tr><td>/boot</td><td align="center">&check;</td><td align="center">&cross;</td><td align="center">&check;</td></tr>
-  <tr><td>/home</td><td align="center">&check;</td><td align="center">&check;</td><td align="center">&check;</td></tr>
-  <tr><td>/var</td><td align="center">&check;</td><td align="center">&cross;</td><td align="center">&check;</td></tr>
-  <tr><td>/var/log</td align="center"><td align="center">&check;</td><td align="center">&check;</td><td align="center">&check;</td></tr>
-  <tr><td>/var/log/audit</td><td align="center">&check;</td><td align="center">&check;</td><td align="center">&check;</td></tr>
-  <tr><td>/dev</td><td align="center">&cross;</td><td align="center">&check;</td><td align="center">&check;</td></tr>
-  <tr><td>/dev/shm</td><td align="center">&check;</td><td align="center">&check;</td><td align="center">&check;</td></tr>
-  <tr><td>/run</td><td align="center">&check;</td><td align="center">&cross;</td><td align="center">&check;</td></tr>
-  <tr><td>/tmp</td><td align="center">&check;</td><td align="center">&check;</td><td align="center">&check;</td></tr>
-  <tr><td>/var/tmp</td><td align="center">&check;</td><td align="center">&check;</td><td align="center">&check;</td></tr>
-</table>
+Aureum CIS Hardening is a Bash tool for reviewing and selectively applying a set of Linux host security controls. It is inspired by [ovh/debian-cis](https://github.com/ovh/debian-cis) and [captainzero93/security_harden_linux](https://github.com/captainzero93/security_harden_linux). It preserves the project attribution and GPL license; see [LICENSE](LICENSE).
 
-In case you are using Grub, you should consider securing it with a password.
+## Supported systems
 
-#### PRE-REQUISITES
-Default install of Debian does not include 'sudo'. You will need to install sudo, add a new non-root user (or an existing non-root user) to sudoers. Ubuntu comes with sudo pre-installed, just make sure that the user login you intend to use for running this script has sudo privileges.
+The script accepts Debian 12 and 13, and Ubuntu 22.04, 24.04 and 26.04 LTS. Ubuntu 18.04 and 20.04 are not supported targets. Each system must have the required packaged tools and a supported systemd host environment for changes.
+
+Audit mode can inspect supported OS installations in containers and on Proxmox hosts. Apply operations are limited to supported systemd hosts and VMs; the script refuses write mode on Proxmox hosts and containers. Use a disposable VM or a tested snapshot before changing a production server.
+
+Ubuntu package availability and security coverage depend on the configured Ubuntu security pocket, Ubuntu Pro entitlements for ESM and Universe packages, and any third-party repositories. Debian package support also depends on the installed release and package source. Review the current support status and vendor update process for every package and repository used by your service. The script does not guarantee that vendor packages are supported or receiving security updates.
+
+## Start with a read-only review
+
+Fetch the script from the branch or release you intend to review, inspect it, and then run:
 
 ```bash
-# run below commands as root. replace username with the name you want
-apt install sudo -y
-useradd username
-usermod -aG sudo username
+chmod 0755 cis_hardening.sh
+sudo ./cis_hardening.sh --audit
 ```
 
-#### USING THE SCRIPT
-**$\textcolor{red}{WARNING:}$** *This is script is meant to be run on a fresh install. Some options in script can potentially lock you out and make your system unusable. This script DID NOT WORK for me on cloud-init virtual machine in Proxmox. Be sure to backup up your system before running this script. Use the script at your own risk!*
-<p>To use the script simply download it and run it with sudo priviliges. When you are done with the hardening process, you can check your system hardening score with <a href="https://github.com/CISOfy/lynis">Lynis</a> which can installed using this script.</p>
+Audit is the default and does not change host configuration. It reports findings with the `REVIEW` label. A completed audit can return status 3 when findings, missing prerequisites or operator checks remain. Exit status 0 means the requested operation completed without reported review items; it is not a compliance certification.
+
+Use dry-run to show the selected apply plan while inspecting the host:
+
+```bash
+sudo ./cis_hardening.sh --dry-run
+sudo ./cis_hardening.sh --dry-run --role router --controls sysctl,permissions
+```
+
+Dry-run does not change host configuration. It cannot prove that a future change will work in every service or network topology.
+
+## Apply selected host controls
+
+Apply explicitly. The default apply set is `sysctl,permissions`; select other controls only after reviewing their impact:
+
+```bash
+sudo ./cis_hardening.sh --apply
+sudo ./cis_hardening.sh --apply --controls sysctl,permissions,auditd,fail2ban,pwquality,updates
+```
+
+Available controls are `sysctl`, `permissions`, `auditd`, `fail2ban`, `pwquality`, `updates`, `clamav`, and `aide`. See [docs/SECURITY-CONTROLS.md](docs/SECURITY-CONTROLS.md) for what each control checks, changes, and leaves for an administrator to verify.
+
+The default role is `server`. Use `--role router` for a host that intentionally routes traffic. Before apply, check service listeners, console or out-of-band access, backups, application health, and any host-specific policy. The script does not enable or reset UFW. Its firewall access operation only adds SSH allow rules to an already active UFW firewall.
+
+## Access changes and recovery
+
+SSH, MFA, and firewall access changes are separate, explicit operations. They require `--apply`, a non-root `--admin` account with sudo, and a real SSH administrator session. A five-minute watchdog restores the tracked access configuration unless a second SSH session confirms the run ID. Keep that second session available and verify the new access path before confirming.
+
+For example, after the script prints a run ID, open a second SSH session and confirm from the same sudo administrator account:
+
+```bash
+sudo ./cis_hardening.sh --confirm-access RUN_ID
+```
+
+To restore tracked configuration and runtime settings from a completed or pending v2 run:
+
+```bash
+sudo ./cis_hardening.sh --restore RUN_ID
+```
+
+Recovery is limited to the state recorded for that v2 run; it is not a system snapshot. It does not roll back installed or upgraded packages, remove a trusted AIDE baseline, or undo changes made outside the run. Retain console access and backups. Review the recovery limits in the security controls guide before applying changes.
+
+MFA mode requires an already configured and tested OTP-only PAM authentication stack and enrolled keys for every permitted SSH account. The script does not enroll OTP devices. The key-only SSH policy can interrupt automation or accounts that rely on passwords; verify an existing administrator public key first.
+
+## Optional package and integrity operations
+
+These operations require explicit apply mode:
+
+```bash
+sudo ./cis_hardening.sh --apply --install-tools
+sudo ./cis_hardening.sh --apply --upgrade
+sudo ./cis_hardening.sh --apply --init-aide
+```
+
+Package operations show an APT simulation and require interactive approval before making package changes. Package install/upgrade transactions have no package rollback. The optional upgrade can affect application dependencies and availability; coordinate it with the service owner and vendor maintenance guidance.
+
+AIDE initialization creates an integrity baseline. Run it only after establishing that the host is in a trusted state. The baseline itself is not rolled back by configuration recovery. ClamAV scheduling records results in the system journal; delivery to a monitored destination must be configured separately.
+
+## Terminal behavior
+
+Animations are shown only in an interactive terminal that supports them. Disable them with `--no-animation`; pipes, redirected output, non-interactive runs and dumb terminals do not display animations. `--interactive` prompts for the operation mode and requires a terminal.
+
+## Existing v1 installations
+
+The v2 audit identifies known v1 configuration files and managed blocks. Apply refuses to proceed when those legacy artifacts are present, so review the reported paths and compare them with the backups made by v1 before deciding how to migrate or remove them. V2 does not automatically migrate or reverse all v1 behavior. In particular, prior PAM, boot, filesystem, firewall, module, USB, package, and user-account changes may remain after removing a v1 drop-in. The v2 `--restore` command only restores state recorded by a v2 run.
+
+## Service-specific planning
+
+- **Proxmox:** use audit mode on the Proxmox host. Apply is refused there. For a Debian or Ubuntu guest VM, retain hypervisor console access and test in a snapshot; guest firewall, network and guest-agent dependencies need local review.
+- **Docker:** audit containers for visibility only. Do not apply host-hardening changes inside containers. Apply to a supported host or VM after checking container networking, mounted filesystems, runtime requirements and daemon-managed settings.
+- **MongoDB:** the script does not configure MongoDB access control, TLS, replica-set security, database auditing, backup policy, or MongoDB vendor repositories. Review MongoDB's own guidance for those controls. Confirm database ports, package origin, maintenance window, backup recovery and support lifecycle before enabling unattended upgrades or running an explicit package upgrade.
+
+The controls are a limited host-hardening aid, not a complete CIS Benchmark implementation, compliance certification, or substitute for a security assessment. The operator remains responsible for validating applicability, exceptions, service behavior, and residual findings.
+
+## Command reference
 
 ```
-wget https://raw.githubusercontent.com/vjkolaventy/cis_hardening/refs/heads/main/cis_hardening.sh
-chmod +x cis_hardening.sh
-sudo ./cis_hardening.sh
+cis_hardening.sh [--audit | --dry-run | --apply] [--role server|router]
+                 [--controls LIST] [--audit-logs 2..99]
+                 [--no-animation] [--interactive]
+cis_hardening.sh --apply --access ssh|mfa|firewall --admin USER [--source CIDR]
+cis_hardening.sh --confirm-access RUN_ID
+cis_hardening.sh --restore RUN_ID
+cis_hardening.sh --apply --install-tools | --apply --upgrade | --apply --init-aide
+cis_hardening.sh --help | --version
 ```
 
-<img width="1734" height="1991" alt="image" src="https://github.com/user-attachments/assets/564f33be-b755-43df-ba59-d702b5036d10" />
+`--audit-logs` is an opt-in auditd rotation setting and requires `auditd` in the control list. See `--help` for exit statuses and argument constraints.
 
-</td></tr>
-</table>
+Copyright (c) 2025 Aureum Network Private Limited. Contributors: Vijay Kolaventy, Abhishek Bandla. Distributed under GPL-3.0-or-later; see [LICENSE](LICENSE).
