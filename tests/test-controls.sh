@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# ShellCheck cannot follow indirect calls to the scenario-specific command doubles.
+# shellcheck disable=SC2317
 # This helper is invoked by test-cli.sh in a disposable container with tmpfs fixtures.
 set -euo pipefail
 
@@ -19,10 +21,12 @@ assert_mode() {
 # writing, backup, readback, failure handling and restoration run as shipped.
 preflight() { [[ -f /.dockerenv && $(stat -f -c %T /fixtures) == tmpfs ]]; }
 systemctl() { [[ $# == 1 && $1 == daemon-reload ]]; }
+systemd-analyze() { [[ $* == 'cat-config sysctl.d' ]] && cat /etc/sysctl.d/*.conf; }
 sysctl() {
     local pair key value
     case $1 in
         -n)
+            if [[ -f /fixtures/denyread && $2 == kernel.kptr_restrict && $(cat /fixtures/live/kernel.kptr_restrict) == 2 ]]; then return 1; fi
             if [[ -f /fixtures/live/$2 ]]; then cat "/fixtures/live/$2"; else echo 0; fi ;;
         -q)
             [[ $2 == -w ]] || return 1
@@ -50,7 +54,7 @@ cp /fixtures/original "$SYS_FILE"
 chmod 600 "$SYS_FILE"
 touch /fixtures/deny
 expect_failure "${apply[@]}"
-runs=("$STATE"/*)
+runs=("$STATE"/????????T??????Z-????????)
 [[ ${#runs[@]} == 1 && -f ${runs[0]}/restored ]] || die 'failed transaction was not restored'
 cmp /fixtures/original "$SYS_FILE" || die 'failed update changed prior file'
 assert_mode "$SYS_FILE" 600
@@ -63,10 +67,16 @@ cmp /fixtures/original "${runs[0]}/files/${SYS_FILE//\//_}" || die 'incorrect ba
 [[ $(cat /fixtures/live/kernel.randomize_va_space) == 0 ]] || die 'runtime setting not restored'
 printf 'ok - failed runtime write restores the original bytes, mode and previous kernel values\n'
 
-rm /fixtures/deny "$SYS_FILE"
+rm /fixtures/deny
+touch /fixtures/denyread
+STATE=/fixtures/readback
+expect_failure "${apply[@]}"
+cmp /fixtures/original "$SYS_FILE" || die 'failed readback changed prior file'
+[[ $(cat /fixtures/live/kernel.randomize_va_space) == 0 ]] || die 'failed readback retained runtime changes'
+rm /fixtures/denyread "$SYS_FILE"
 STATE=/fixtures/success
 invoke "${apply[@]}"
-runs=("$STATE"/*)
+runs=("$STATE"/????????T??????Z-????????)
 first=${runs[0]##*/}
 [[ -f $SYS_FILE ]] || die 'missing managed configuration'
 grep -Fxq $'absent\t'"$SYS_FILE"$'\t-' "$STATE/$first/manifest" || die 'missing absent-file record'
@@ -77,8 +87,10 @@ invoke "${apply[@]}"
 cmp "$SYS_FILE" /fixtures/expected || die 'repeat apply changed content'
 [[ $(stat -c '%i' "$SYS_FILE") == "$before" ]] || die 'repeat apply replaced identical file'
 [[ $(grep -Fc kernel.kptr_restrict=2 "$SYS_FILE") == 1 ]] || die 'duplicate managed sysctl'
-runs=("$STATE"/*)
+runs=("$STATE"/????????T??????Z-????????)
 [[ ${#runs[@]} == 2 ]] || die 'expected two independent runs'
+expect_failure --restore "$first"
+cmp "$SYS_FILE" /fixtures/expected || die 'out-of-order restore changed policy'
 for dir in "${runs[@]}"; do
     if [[ ${dir##*/} != "$first" ]]; then invoke --restore "${dir##*/}"; fi
 done
@@ -153,6 +165,13 @@ proof_session=$old_session
 admin_session() {
     [[ $proof_user == "$ADMIN" ]] || return 1
     SESSION=$proof_session
+    ADMIN_CONTEXT="user=$ADMIN,addr=192.0.2.20,host=192.0.2.20,laddr=192.0.2.10,lport=2222"
+}
+sshd() {
+    [[ $* == "-T -C user=operator,addr=192.0.2.20,host=192.0.2.20,laddr=192.0.2.10,lport=2222" ]] || return 1
+    printf '%s\n' 'authenticationmethods publickey' 'permitrootlogin no' \
+        'pubkeyauthentication yes' 'permitemptypasswords no' 'maxauthtries 4' 'logingracetime 60'
+    if [[ -e /fixtures/weaker-match ]]; then echo 'passwordauthentication yes'; else echo 'passwordauthentication no'; fi
 }
 expect_failure --confirm-access "$RUN_ID"
 touch "$RUN/ready"
@@ -162,6 +181,13 @@ proof_session=$new_session
 expect_failure --confirm-access "$RUN_ID"
 [[ -f $RUN/pending && ! -e $RUN/confirmed ]] || die 'failed proof disarmed recovery'
 proof_user=operator
+mv "$RUN/existing-sessions" "$RUN/saved-sessions"
+expect_failure --confirm-access "$RUN_ID"
+mv "$RUN/saved-sessions" "$RUN/existing-sessions"
+touch /fixtures/weaker-match
+expect_failure --confirm-access "$RUN_ID"
+rm /fixtures/weaker-match
+[[ -e $RUN/pending ]] || die 'failed session evidence or effective policy cleared rollback'
 secure_state
 (
     exec 9<&-
