@@ -4,6 +4,10 @@ on:
   push:
   pull_request:
 
+concurrency:
+  group: hardening-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 permissions:
   contents: read
 
@@ -42,3 +46,19 @@ jobs:
           persist-credentials: false
       - name: Test in an isolated Linux container
         run: bash tests/test-cli.sh "${{ matrix.image }}"
+      - name: Verify installed AIDE and password-quality packages
+        run: |
+          docker run --rm --security-opt=no-new-privileges \
+            --mount "type=bind,src=$PWD,dst=/src,readonly" \
+            "${{ matrix.image }}" bash /src/tests/test-packages.sh
+
+  systemd:
+    name: Ubuntu 24.04 hosted VM recovery
+    timeout-minutes: 8
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Verify permissions restore and the real systemd watchdog
+        run: sudo env GITHUB_ACTIONS="$GITHUB_ACTIONS" RUNNER_ENVIRONMENT="${{ runner.environment }}" bash tests/test-vm.sh
