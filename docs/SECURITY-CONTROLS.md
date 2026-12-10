@@ -1,0 +1,58 @@
+# Security control coverage and operator checks
+
+Aureum CIS Hardening 2.0 implements a limited set of host controls. The table maps reported review items to the script behavior and the checks that remain with the system owner. A `REVIEW` finding is not proof of an exploitable vulnerability; it means the script cannot safely decide or complete the work without local context.
+
+Supported targets are Debian 12/13 and Ubuntu 22.04/24.04/26.04 LTS. Writes require a supported systemd host or VM. Proxmox hosts and containers are audit-only. Audit mode is read-only; dry-run inspects the host and prints the chosen plan without changing it. Apply is explicit and may still stop with a finding or error.
+
+## Host controls
+
+| Control | Review finding and implementation/check | Residual manual work |
+| --- | --- | --- |
+| `sysctl` | Reviews a managed kernel/network baseline and live values, including interface-specific redirect and source-route settings. Apply writes `/etc/sysctl.d/90-cis-hardening.conf` and sets the selected values. The default `server` role refuses apply when IPv4 or IPv6 forwarding is active or cannot be verified. | Choose `--role router` only for an intentional router. Review interface-specific exceptions, application/network behavior, and reboot persistence. The script does not disable IPv6 or kernel modules wholesale. |
+| `permissions` | Checks root ownership and bounded modes for account databases, sudoers files, and SSH server configuration. Apply snapshots metadata and corrects the listed files only after rejecting unsafe symlinks or paths. | Review custom access-control tooling, ACLs, nonstandard file layouts, and any local policy that depends on broader read access. |
+| `auditd` | Checks the audit service and kernel state and manages identity-file watch rules in `/etc/audit/rules.d/50-cis-hardening.rules`. Optional `--audit-logs N` enables log rotation settings when `auditd` is selected. Immutable kernel audit policy may require a reboot before staged rules load. | Confirm audit storage capacity, retention, forwarding, alerting, and organizational event requirements. Configure log rotation only after evaluating disk sizing and existing auditd settings. |
+| `fail2ban` | Checks for the packaged Fail2ban tools, active service, SSH listeners, jail status, and configured ports. Apply writes an SSH jail using the systemd backend to `/etc/fail2ban/jail.d/90-cis-hardening.local`. | Install and activate the packaged service first. Validate firewall actions, ban duration, allowlists, external SSH ports, and monitoring. A detected jail does not prove that bans reach the intended firewall. |
+| `pwquality` | Checks that the pwquality library and tools exist, and that `pam_pwquality.so` is active in the common password stack. Apply writes a managed drop-in with minimum length, class, difference, repeat, and root enforcement settings. | Activate and review the distribution PAM profile and control order. Check whether `/etc/security/pwquality.conf` overrides the drop-in, test account workflows, and verify local password policy. No PAM stack is rewritten automatically. |
+| `updates` | Configures APT periodic package-list refresh and unattended upgrades and checks effective APT settings and timer state. It prints effective origin matching rules and flags security-origin coverage for review. | Confirm the security pocket and allowed origins for the installed suite, package pinning, vendor repositories, reboot policy, maintenance windows, and application compatibility. On Ubuntu, verify Ubuntu Pro entitlement and ESM coverage where needed. The control cannot certify vendor package support or that every dependency receives security fixes. |
+| `clamav` | If scanner tooling is installed, apply creates a daily systemd scan of `/home` and `/var/tmp` with cross-filesystem traversal disabled. It checks timer state and signature-refresh service state. | Review scan results in the journal and configure alert delivery to a monitored destination. Confirm scan paths, load impact, exclusions, signature update health, and response procedures. Email transport is not configured. |
+| `aide` | Checks whether AIDE and its baseline exist and checks the packaged daily timer. Apply can enable the timer after a baseline exists. | Establish a trusted state, then use the separate `--apply --init-aide` operation to create the baseline. Validate the generated database and protect it from the host being monitored. Plan authorized database updates and alert review. Configuration restore does not remove or restore an AIDE baseline. |
+
+Run one or more controls with `--controls`; the default apply set is `sysctl,permissions`. Audit checks can return `REVIEW` for absent packages or prerequisites instead of installing them. `--install-tools` is a separate, explicit package operation.
+
+## Access operations
+
+Access changes are separate from the host controls and require `--apply`, a non-root sudo administrator, and execution from a real SSH session. The script creates a protected transaction record and starts a five-minute rollback watchdog.
+
+| Operation | Script behavior | Required operator check |
+| --- | --- | --- |
+| `--access ssh` | Verifies the named account's standard authorized key and applies a key-only SSH administration drop-in. It validates SSH configuration and reloads the service. | Keep the current session open. Open a second SSH session using the named account and key; confirm with `--confirm-access RUN_ID` only after login succeeds. Review forced-command keys, automation, break-glass accounts, and other included SSH configuration. |
+| `--access mfa` | Applies the key plus keyboard-interactive PAM policy after checking for a preconfigured OTP-only PAM stack and enrollment for every explicitly allowed SSH account. | Test the enrolled factors and a second login before confirmation. The script does not enroll OTP devices or build a PAM stack. |
+| `--access firewall` | Requires active UFW, a scoped source CIDR, an active SSH service, and verified listeners; it adds SSH allow rules for those ports and reloads UFW. It does not enable or reset UFW. | Confirm the management CIDR from the actual administration network, existing rules, IPv4/IPv6 behavior, cloud firewalls, and out-of-band access. Verify a second SSH session before confirmation. |
+
+Confirm a pending access change from the second session using the same sudo administrator. Otherwise, the watchdog attempts to restore the tracked configuration after five minutes and reboots the host. A manual `--restore RUN_ID` restores files and runtime state recorded for that v2 run. It is not a system snapshot and cannot reverse package transactions, undo out-of-band changes, restore untracked state, or guarantee recovery from storage failure, power loss, or a broken boot. Preserve a console path and tested backups.
+
+## Package and baseline operations
+
+- `--apply --install-tools` uses APT simulation followed by interactive approval before installing the selected tools. It does not remove packages.
+- `--apply --upgrade` simulates then interactively approves the APT upgrade. Package changes are not rolled back by `--restore`; take a recoverable system backup and follow application/vendor maintenance procedures.
+- `--apply --init-aide` initializes an AIDE database. Run only after confirming the system is trusted. This baseline is not reverted by transaction recovery.
+
+These operations need working package sources and may require operator action if dependencies, package support, or service compatibility is uncertain. Do not infer security support from package installation success.
+
+## v1 migration and legacy configurations
+
+The audit checks known v1 paths and marked configuration blocks, including the former sysctl and SSH drop-ins, module and netfilter files, module-lock service, and managed blocks in common PAM, GRUB, fstab, pwquality, and Fail2ban files. When it finds these artifacts, audit reports their paths. Apply stops and asks the operator to reconcile them before retrying.
+
+Compare each artifact with the backup made by the earlier v1 script and inspect effective settings and service behavior. The v2 tool does not automatically convert or remove all v1 settings. Its transaction recovery only knows files and runtime settings recorded by a v2 run. Removing a v1 marker or drop-in does not undo prior account, package, boot, PAM, firewall, mount, USB, or kernel-module changes. In particular, do not assume that restoring the old sysctl/SSH files alone restores login or boot behavior.
+
+## Platform and application boundaries
+
+- **Proxmox:** host audit only; write operations are refused on the Proxmox host. For a supported Debian/Ubuntu guest VM, check guest networking, firewall rules, console access, guest-agent dependencies, and snapshots.
+- **Docker:** container audit only; do not apply host controls inside containers. Apply on a supported host or VM after considering namespaces, mounted filesystems, container networking, daemon policy and runtime dependencies.
+- **MongoDB:** no database user, authorization, TLS, replica-set, auditing, backup, or vendor-repository hardening is performed. Review MongoDB's vendor guidance, package support channel, listening ports, backups, upgrade compatibility, and maintenance procedure separately.
+
+## Compliance and support limits
+
+This control set is not a complete CIS Benchmark implementation and does not certify compliance. Applicability, benchmark edition/level, exceptions, evidence collection, and service-specific controls require independent review. Read the actual findings and verify them against the local security policy.
+
+For Debian, check the support lifecycle for the release and installed packages, including packages maintained outside the main archive. For Ubuntu, confirm the release's support phase, configured security pockets, Ubuntu Pro entitlements for ESM Apps/Infra or Universe packages, and third-party vendor support. The script can flag missing cached security origins or request a support review; it cannot guarantee a support contract, repository freshness, vendor response, or future update availability.
