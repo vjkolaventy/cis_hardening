@@ -14,7 +14,7 @@ PW_FILE=/etc/security/pwquality.conf.d/90-cis-hardening.conf
 APT_FILE=/etc/apt/apt.conf.d/99cis-periodic
 MODE=audit ROLE=server CONTROLS=sysctl,permissions ACCESS='' ADMIN='' SOURCE='' ACTION='' RUN_ID=''
 ANIMATION=1 INTERACTIVE=0 AUDIT_LOGS='' RUN='' SPINNER='' TMPFILE='' FINDINGS=0 FAILURES=0
-OS_ID='' OS_SUITE=''
+OS_ID='' OS_SUITE='' USERS='' EXPIRY_DAYS=''
 CONTROL_ARG=0 ROLE_ARG=0 MODE_ARG=0 ADMIN_CONTEXT='' ACCESS_UNIT=''
 
 usage() {
@@ -27,6 +27,7 @@ Aureum CIS Hardening 2.0 | Debian 12/13 and Ubuntu 22.04/24.04/26.04 LTS
   cis_hardening.sh --confirm-access RUN_ID     From a second SSH session using sudo
   cis_hardening.sh --restore RUN_ID            Restore tracked host configuration
   cis_hardening.sh --apply --install-tools | --apply --upgrade | --apply --init-aide
+  cis_hardening.sh --dry-run|--apply --password-expiry-days 90 --users alice,bob
   cis_hardening.sh --help | --version
 
 Audit is read-only. Dry-run prints the selected plan and inspects the host.
@@ -36,6 +37,9 @@ Firewall adds SSH allowances only to an active UFW. SSH applies a key-only
 administration policy. MFA requires a preconfigured PAM OTP stack and enrollment.
 Package operations run interactively after an APT simulation. Package transactions
 and integrity baselines have different recovery procedures from config restore.
+Password aging is opt-in. Select local human accounts only after ruling out MFA
+on upstream/uninspected routes (VPN, IdP, desktop). Local SSH/PAM must show plain
+password access. Unknown/MFA/key-only accounts and stricter existing limits stay.
 Exit 0 completed, 1 operational failure, 2 invalid request/unsupported host,
 3 unresolved finding, missing prerequisite, or pending operator verification.
 HELP
@@ -57,7 +61,7 @@ parse() {
             --audit|--dry-run|--apply)
                 ((MODE_ARG == 0)) || { die_usage 'Select one mode'; return 2; }
                 MODE_ARG=1; MODE=${1#--} ;;
-            --role|--controls|--audit-logs|--access|--admin|--source|--restore|--confirm-access)
+            --role|--controls|--audit-logs|--access|--admin|--source|--password-expiry-days|--users|--restore|--confirm-access)
                 [[ $# -ge 2 && -n $2 && $2 != --* ]] || { die_usage "Missing value for $1"; return 2; }
                 case $1 in
                     --role) ROLE_ARG=1; ROLE=$2 ;;
@@ -66,6 +70,8 @@ parse() {
                     --access) set_action access || return 2; ACCESS=$2 ;;
                     --admin) ADMIN=$2 ;;
                     --source) SOURCE=$2 ;;
+                    --password-expiry-days) set_action aging || return 2; EXPIRY_DAYS=$2 ;;
+                    --users) USERS=$2 ;;
                     --restore|--confirm-access) set_action "${1#--}" || return 2; RUN_ID=$2 ;;
                 esac
                 shift ;;
@@ -94,6 +100,10 @@ parse() {
             *) [[ $MODE == apply || $MODE == dry-run ]] || { die_usage 'Specify --apply or --dry-run'; return 2; } ;;
         esac
     fi
+    if [[ $ACTION == aging ]]; then
+        [[ $EXPIRY_DAYS == 90 && $USERS =~ ^[a-z_][a-z0-9_-]*(,[a-z_][a-z0-9_-]*)*$ ]] ||
+            { die_usage 'Password aging requires --password-expiry-days 90 and --users user1,user2'; return 2; }
+    elif [[ -n $USERS ]]; then die_usage '--users requires --password-expiry-days 90'; return 2; fi
     if [[ $ACTION == access ]]; then
         [[ $ACCESS =~ ^(ssh|mfa|firewall)$ && $ADMIN =~ ^[a-z_][a-z0-9_-]*$ && $ADMIN != root ]] ||
             { die_usage 'Choose ssh, mfa or firewall and a non-root --admin'; return 2; }
@@ -814,7 +824,7 @@ restore_run() {
         case $active in inactive) systemctl stop "$key" || return 1 ;; active) systemctl start "$key" || return 1 ;; *) return 1 ;; esac
         case $enabled in disabled) systemctl disable "$key" || return 1 ;; enabled) systemctl enable "$key" || return 1 ;; *) return 1 ;; esac
     done <<< "$order"
-    restore_files && systemctl daemon-reload || return 1
+    if [[ -s $RUN/manifest ]]; then restore_files && systemctl daemon-reload || return 1; fi
     while IFS=$'\t' read -r kind key value; do
         case $kind in
             sysctl) [[ $key =~ ^(kernel|net|fs)\.[a-z0-9_.]+$ && $value =~ ^-?[0-9]+$ ]] && sysctl -q -w "$key=$value" || return 1 ;;
@@ -824,6 +834,7 @@ restore_run() {
             reload) case $key in ssh) sshd -t && systemctl reload ssh.service || return 1 ;;
                 ufw) ufw reload || return 1 ;; fail2ban) fail2ban-client -t && fail2ban-client reload || return 1 ;;
                 auditd) auditctl --signal reload || return 1 ;; *) return 1 ;; esac ;;
+            aging) restore_age "$key" "$value" || return 1 ;;
             baseline) say "Preserved integrity database $key; manage it separately from host configuration" ;;
             ''|timer) ;;
             *) return 1 ;;
@@ -831,6 +842,197 @@ restore_run() {
     done <<< "$order"
     if [[ -e $RUN/pending ]]; then disarm_watchdog || return 1; fi
     touch "$RUN/restored" && finish_restore && say "Restored configuration and tracked runtime settings for $RUN_ID"
+}
+
+# Emit only non-secret local aging fields. Never move hashes into shell
+# variables, logs or recovery records. Empty shadow aging fields mean unset.
+aging_metadata() {
+    local user=$1 entry uid home shell limits lo hi nss status
+    [[ -r /etc/passwd && -r /etc/shadow && -r /etc/login.defs ]] || return 1
+    entry=$(awk -F: -v u="$user" '$1==u {n++; print $3, $6, $7} END {exit n!=1}' /etc/passwd) || return 1
+    read -r uid home shell <<< "$entry"
+    limits=$(awk '$1=="UID_MIN" {lo=$2} $1=="UID_MAX" {hi=$2} END {print lo,hi}' /etc/login.defs) || return 1
+    read -r lo hi <<< "$limits"
+    [[ $uid =~ ^[0-9]+$ && $lo =~ ^[0-9]+$ && $hi =~ ^[0-9]+$ ]] || return 1
+    awk -F: -v id="$uid" '$3==id {n++} END {exit n!=1}' /etc/passwd || return 1
+    nss=$(getent passwd "$user" | cut -d: -f3) || return 1
+    [[ $nss == "$uid" && $user != root && $uid -ne 0 ]] || return 1
+    if (( uid < lo || uid > hi )) || [[ $home != /* || $shell == */nologin || $shell == */false ]] ||
+        ! grep -Fxq "$shell" /etc/shells; then
+        printf '%s system -1 -1 -1 -1 -1\n' "$uid"; return 0
+    fi
+    status=$(awk -F: -v u="$user" '
+        $1==u {
+            n++
+            if ($2=="") lock="empty"
+            else if ($2~/^[!*]/) lock="locked"
+            else if ($2~/^\$/) lock="usable"
+            else lock="unknown"
+            printf "%s",lock
+            for(i=3;i<=8;i++) {
+                if(i==6) continue
+                if($i!="" && $i!~/^(-1|0|[1-9][0-9]*)$/) bad=1
+                printf " %s",($i=="" ? "-1" : $i)
+            }
+            print ""
+        }
+        END {exit n!=1 || bad}' /etc/shadow) || return 1
+    printf '%s %s\n' "$uid" "$status"
+}
+
+# A single global effective context is representative only when the active
+# service uses the standard configuration tree and no source-dependent Match.
+plain_ssh_layout() {
+    local file args environment envfiles start_stamp now primary modified
+    systemctl is-active --quiet ssh.service || return 1
+    args=$(systemctl show -p ExecStart --value ssh.service) || return 1
+    # Require the packaged daemon command; unrecognized options may point at
+    # another config. Quotes here denote literal systemd command placeholders.
+    case $args in
+        *"argv[]=/usr/sbin/sshd -D \$SSHD_OPTS ;"*|*'argv[]=/usr/sbin/sshd -D ;'*) ;;
+        *) return 1 ;;
+    esac
+    if [[ -e /etc/default/ssh ]]; then
+        awk '
+            /^[[:space:]]*#/ || /^[[:space:]]*$/ {next}
+            /^[[:space:]]*SSHD_OPTS=/ {
+                sub(/^[[:space:]]*SSHD_OPTS=[[:space:]]*/,""); sub(/[[:space:]]*#.*/,"")
+                gsub(/[[:space:]]/,""); if($0!="" && $0!="\"\"" && $0!="\047\047") bad=1
+            }
+            END {exit bad}' /etc/default/ssh || return 1
+    fi
+    environment=$(systemctl show -p Environment --value ssh.service) || return 1
+    [[ $environment != *'SSHD_OPTS='* ]] || return 1
+    envfiles=$(systemctl show -p EnvironmentFiles --value ssh.service) || return 1
+    [[ -z $envfiles || $envfiles == '/etc/default/ssh (ignore_errors=yes)' ]] || return 1
+    start_stamp=$(systemctl show -p ActiveEnterTimestamp --value ssh.service) || return 1
+    now=$(date -d "$start_stamp" +%s) || return 1
+    for file in /etc/ssh/sshd_config.d /etc/default/ssh; do
+        [[ -e $file ]] || continue
+        modified=$(stat -Lc %Y "$file") && [[ $modified -lt $now ]] || return 1
+    done
+    for file in /etc/ssh/sshd_config /etc/ssh/sshd_config.d/*.conf; do
+        if [[ ! -e $file ]]; then [[ $file == '/etc/ssh/sshd_config.d/*.conf' ]] && continue; return 1; fi
+        [[ -f $file && -r $file && ! -L $file ]] || return 1
+        modified=$(stat -c %Y "$file") && [[ $modified -lt $now ]] || return 1
+        primary=0
+        if [[ $file == /etc/ssh/sshd_config ]]; then primary=1; fi
+        awk -v primary="$primary" '
+            {sub(/#.*/,""); k=tolower($1)}
+            k=="match" || k=="include" && (!primary || NF!=2 || $2!="/etc/ssh/sshd_config.d/*.conf") {bad=1}
+            END {exit bad}' "$file" || return 1
+    done
+}
+
+standard_pam_auth() {
+    local file
+    # Accept only the conventional local UNIX authentication path. A custom
+    # provider, conditional substack or credential module needs operator review.
+    awk '
+        $1=="@include" || $1=="-auth" {bad=1}
+        $1=="auth" {
+            if($2=="[success=1" && $3=="default=ignore]" && $4=="pam_unix.so") {unix++; u=NR}
+            else if($2=="requisite" && $3=="pam_deny.so") {deny++; d=NR}
+            else if($2=="required" && $3=="pam_permit.so") {permit++; p=NR}
+            else if($2!="optional" || $3!="pam_cap.so") bad=1
+        }
+        END {exit bad || unix!=1 || deny!=1 || permit!=1 || !(u<d && d<p)}' /etc/pam.d/common-auth || return 1
+    for file in login sshd sudo su common-auth common-account common-session common-password common-session-noninteractive; do
+        [[ -r /etc/pam.d/$file ]] || return 1
+        if awk '!/^[[:space:]]*#/ && /pam_(exec|duo|google_authenticator|u2f|yubico|sss|ldap|radius|oath|fprintd|pkcs11|ssh_agent_auth)\.so/ {found=1} END {exit !found}' "/etc/pam.d/$file"; then return 1; fi
+    done
+    for file in login sshd sudo su; do
+        [[ -r /etc/pam.d/$file ]] || return 1
+        awk '
+            $1=="@include" {
+                if($2=="common-auth") n++
+                else if($2!~/^common-(account|password|session|session-noninteractive)$/) bad=1
+            }
+            $1=="-auth" {bad=1}
+            $1=="auth" && $3!~/^pam_(rootok|nologin|faildelay|securetty|env|group|wheel)\.so$/ {bad=1}
+            END {exit bad || n!=1}' "/etc/pam.d/$file" || return 1
+    done
+    for file in common-account common-password common-session common-session-noninteractive; do
+        [[ -r /etc/pam.d/$file ]] || return 1
+        if grep -Eq '^[[:space:]]*(-?auth[[:space:]]|@include[[:space:]])' "/etc/pam.d/$file"; then return 1; fi
+    done
+}
+aging_auth() {
+    local user=$1 cfg methods home ADMIN=$1 ADMIN_CONTEXT
+    if ! plain_ssh_layout || ! sshd -t; then say unknown; return 0; fi
+    ADMIN_CONTEXT="user=$user,host=localhost,addr=127.0.0.1,laddr=127.0.0.1,lport=22"
+    cfg=$(sshd -T -C "$ADMIN_CONTEXT") || { say unknown; return 0; }
+    methods=$(awk '$1=="authenticationmethods" {$1=""; sub(/^ /,""); print}' <<< "$cfg") || return 1
+    if [[ $methods == publickey,keyboard-interactive:pam ]] &&
+        grep -Fxq 'usepam yes' <<< "$cfg" && grep -Fxq 'kbdinteractiveauthentication yes' <<< "$cfg" &&
+        mfa_ready; then say mfa; return 0; fi
+    if [[ $methods == publickey ]] || { [[ $methods == any ]] && grep -Fxq 'passwordauthentication no' <<< "$cfg" &&
+        grep -Fxq 'kbdinteractiveauthentication no' <<< "$cfg"; }; then say key-only; return 0; fi
+    home=$(getent passwd "$user" | cut -d: -f6) || { say unknown; return 0; }
+    if [[ $methods != any && $methods != password ]] || ! grep -Fxq 'passwordauthentication yes' <<< "$cfg" ||
+        ! grep -Fxq 'usepam yes' <<< "$cfg" || grep -Eq '^(allowusers|allowgroups|denyusers|denygroups) ' <<< "$cfg" ||
+        [[ ! -d $home || ! -x $home || -e $home/.google_authenticator || -L $home/.google_authenticator ||
+           -e $home/.config/Yubico/u2f_keys || -e /etc/u2f_mappings ]] ||
+        ! standard_pam_auth; then say unknown; return 0; fi
+    say plain
+}
+restore_age() {
+    local user=$1 info=$2 old_uid old_max new_max data uid state current
+    IFS=: read -r old_uid old_max new_max <<< "$info"
+    [[ $user =~ ^[a-z_][a-z0-9_-]*$ && $user != root && $old_uid =~ ^[0-9]+$ &&
+        $old_max =~ ^(-1|[0-9]+)$ && $new_max == 90 ]] || return 1
+    data=$(aging_metadata "$user") || return 1
+    read -r uid state _ _ current _ _ <<< "$data"
+    [[ $uid == "$old_uid" && $state != system ]] || return 1
+    [[ $current != "$old_max" ]] || return 0
+    [[ $current == "$new_max" ]] || { fail "Password age for $user changed independently; review before recovery"; return 1; }
+    chage -M "$old_max" "$user" || return 1
+    data=$(aging_metadata "$user") || return 1
+    read -r uid state _ _ current _ _ <<< "$data"
+    [[ $uid == "$old_uid" && $current == "$old_max" ]]
+}
+age_accounts() {
+    local user data uid state last min max inactive expires classification today age check check_uid check_last check_max
+    local -a targets
+    local -A seen=()
+    today=$(( $(date -u +%s) / 86400 ))
+    IFS=, read -ra targets <<< "$USERS"
+    say 'SCOPE   Named accounts attest that upstream MFA and other uninspected sign-in paths have been ruled out.'
+    for user in "${targets[@]}"; do
+        [[ ! -v "seen[$user]" ]] || continue
+        seen[$user]=1
+        data=$(aging_metadata "$user") || { finding "$user: cannot verify an eligible local account and read its aging fields"; continue; }
+        read -r uid state last min max inactive expires <<< "$data"
+        case $state in
+            locked|system) say "SKIP    $user: $state account"; continue ;;
+            usable) ;;
+            *) finding "$user: password status is $state"; continue ;;
+        esac
+        if (( expires >= 0 && expires <= today )); then say "SKIP    $user: account already expired"; continue; fi
+        classification=$(aging_auth "$user") || return 1
+        case $classification in
+            mfa) say "EXEMPT  $user: required SSH MFA verified; max age stays $max"; continue ;;
+            key-only) say "SKIP    $user: SSH key-only; max age stays $max"; continue ;;
+            plain) ;;
+            *) finding "$user: MFA unknown, custom or conditional; max age stays $max"; continue ;;
+        esac
+        if (( max >= 0 && max <= 90 )); then say "KEEP    $user: existing max $max days"; continue; fi
+        if (( last <= 0 || min > 90 || last > today )); then finding "$user: inconsistent or unset change date/minimum; max age stays $max"; continue; fi
+        age=$((today-last))
+        say "PLAN    $user: password max $max -> 90 days; last changed $age days ago"
+        if (( age >= 90 )); then say "NOTICE  $user: password may be immediately due for change"; fi
+        if (( inactive >= 0 && age >= 90 + inactive )); then
+            finding "$user: inactivity limit would immediately block access; arrange a password change first"; continue
+        fi
+        if [[ $MODE == apply ]]; then
+            if [[ -z $RUN ]]; then new_run || return 1; fi
+            record aging "$user" "$uid:$max:90" && chage -M 90 "$user" || return 1
+            check=$(aging_metadata "$user") || return 1
+            read -r check_uid _ check_last _ check_max _ _ <<< "$check"
+            [[ $check_uid == "$uid" && $check_last == "$last" && $check_max == 90 ]] || return 1
+            say "APPLIED $user: max age verified at 90 days"
+        fi
+    done
 }
 
 legacy_paths() {
@@ -994,7 +1196,8 @@ $legacy"
     fi
     if [[ $MODE == audit || $MODE == dry-run ]] && [[ $ACTION != restore && $ACTION != confirm-access ]]; then
         if [[ $MODE == dry-run ]]; then say "PLAN    role=$ROLE controls=$CONTROLS operation=${ACTION:-baseline} access=${ACCESS:-none}; no changes"; fi
-        run_controls && host_audit || return 1
+        if [[ $ACTION == aging ]]; then age_accounts || return 1
+        else run_controls && host_audit || return 1; fi
     else
         umask 077
         secure_state || { fail 'Cannot open protected transaction state'; return 1; }
@@ -1009,6 +1212,11 @@ $legacy"
             access) access_transaction || {
                 if [[ -n $RUN && -e $RUN/pending ]]; then restore_run || fail "Automatic restore incomplete: $RUN_ID"; fi
                 fail 'Access transaction failed'; return 1; } ;;
+            aging) if ! age_accounts; then
+                    if [[ -n $RUN ]]; then restore_run || fail "Automatic restore incomplete: $RUN_ID"; fi
+                    fail 'Password aging operation failed'; return 1
+                fi
+                [[ -z $RUN ]] || rm -f -- "$RUN/in-progress" || return 1 ;;
             install-tools|upgrade) packages || { fail 'Package operation failed'; return 1; } ;;
             init-aide) init_aide || { fail 'AIDE initialization failed'; return 1; }
                 [[ -z $RUN ]] || rm -f -- "$RUN/in-progress" || return 1 ;;
