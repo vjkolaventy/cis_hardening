@@ -65,6 +65,17 @@ Recovery is limited to the state recorded for that v2 run; it is not a system sn
 
 MFA mode requires an already configured and tested OTP-only PAM authentication stack and enrolled keys for every permitted SSH account. The script does not enroll OTP devices. The key-only SSH policy can interrupt automation or accounts that rely on passwords; verify an existing administrator public key first.
 
+## Optional 90-day password maximum age
+
+Password aging is off by default. Review an explicit list of local human accounts first, then apply only to the named accounts:
+
+```bash
+sudo ./cis_hardening.sh --dry-run --password-expiry-days 90 --users alice,bob
+sudo ./cis_hardening.sh --apply --password-expiry-days 90 --users alice,bob
+```
+
+The account list attests that upstream or uninspected MFA paths have been ruled out. The tool changes only the maximum-age limit for accounts with recognized plain-password SSH/PAM login; verified SSH OTP accounts are exempt. Key-only, locked, expired, custom/unknown-auth, and stricter existing policies are left unchanged or reported for review. A password already older than 90 days may be due immediately. Recovery restores only the prior maximum-age limit when the recorded account UID and current limit still match. See [docs/SECURITY-CONTROLS.md](docs/SECURITY-CONTROLS.md) for account selection, PAM limits, and recovery details.
+
 ## Optional package and integrity operations
 
 These operations require explicit apply mode:
@@ -118,6 +129,7 @@ cis_hardening.sh --apply --access ssh|mfa|firewall --admin USER [--source CIDR]
 cis_hardening.sh --confirm-access RUN_ID
 cis_hardening.sh --restore RUN_ID
 cis_hardening.sh --apply --install-tools | --apply --upgrade | --apply --init-aide
+cis_hardening.sh --dry-run|--apply --password-expiry-days 90 --users alice,bob
 cis_hardening.sh --help | --version
 ```
 
