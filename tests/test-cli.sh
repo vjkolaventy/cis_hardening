@@ -92,6 +92,10 @@ check 'plain redirected spinner' 0 "${unprivileged[@]}" "$image" bash -c "$anima
 check 'terminal opt-out' 0 --tty --env NO_COLOR=1 "${unprivileged[@]}" "$image" bash -c "$animate"
 [[ ! -s $out ]] || { echo 'Spinner output with NO_COLOR' >&2; exit 1; }
 
+check 'interactive menu argument and cancellation fixtures' 0 \
+    "${unprivileged[@]}" "$image" bash /src/tests/test-menu.sh
+cat "$out"
+
 check 'isolated transaction and policy fixtures' 0 \
     --tmpfs /fixtures:rw,nodev,nosuid,noexec,mode=0700 \
     --tmpfs /etc/sysctl.d:rw,nodev,nosuid,noexec,mode=0755 \
