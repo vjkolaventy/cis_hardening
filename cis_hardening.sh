@@ -22,15 +22,17 @@ usage() {
 Aureum CIS Hardening 2.0 | Debian 12/13 and Ubuntu 22.04/24.04/26.04 LTS
   cis_hardening.sh [--audit | --dry-run | --apply] [--role server|router]
                    [--controls sysctl,permissions,auditd,fail2ban,pwquality,updates,clamav,aide]
-                   [--audit-logs 2..99] [--no-animation] [--interactive]
+                   [--audit-logs 2..99] [--no-animation]
   cis_hardening.sh --apply --access ssh|mfa|firewall --admin USER [--source CIDR]
   cis_hardening.sh --confirm-access RUN_ID     From a second SSH session using sudo
   cis_hardening.sh --restore RUN_ID            Restore tracked host configuration
   cis_hardening.sh --apply --install-tools | --apply --upgrade | --apply --init-aide
   cis_hardening.sh --dry-run|--apply --password-expiry-days 90 --users alice,bob
-  cis_hardening.sh --interactive [--no-animation]\n  cis_hardening.sh --help | --version
+  cis_hardening.sh --interactive [--no-animation]
+  cis_hardening.sh --help | --version
 
-Interactive mode opens a menu for the supported operations in a terminal.\nAudit is read-only. Dry-run prints the selected plan and inspects the host.
+Run without arguments in a terminal to open the menu. Piped or redirected runs default to audit.
+Audit is read-only. Dry-run prints the selected plan and inspects the host.
 Apply defaults to sysctl and permissions. Other controls require selection.
 Access changes revert after five minutes unless confirmed from a new session.
 Firewall adds SSH allowances only to an active UFW. SSH applies a key-only
@@ -1204,33 +1206,42 @@ run_controls() {
         stop_animation
     done
 }
+render_menu() {
+    local accent='' gold='' bold='' reset='' review='+' maintain='+' recover='+' rule='------------------------------------'
+    if [[ -t 1 && ${TERM:-dumb} != dumb ]]; then
+        case ${menu_locale:-} in
+            *[Uu][Tt][Ff]-8*|*[Uu][Tt][Ff]8*) review='◎' maintain='⚙' recover='↶'; rule='────────────────────────────────────' ;;
+        esac
+        if [[ ! -v NO_COLOR ]]; then
+            accent=$'\e[1;36m'; gold=$'\e[1;33m'; bold=$'\e[1m'; reset=$'\e[0m'
+        fi
+    fi
+    printf '\n%sAUREUM%s  %sCIS Hardening%s  v%s\n' "$accent" "$reset" "$bold" "$reset" "$VERSION"
+    printf '%s%s%s\n' "$accent" "$rule" "$reset"
+    printf '%s%s  Review & plan%s\n' "$accent" "$review" "$reset"
+    printf '   1  Audit this host\n   2  Preview a hardening plan\n'
+    printf '\n%s%s  Configure & maintain%s\n' "$gold" "$maintain" "$reset"
+    printf '   3  Apply host controls\n   4  Configure SSH, MFA or firewall\n'
+    printf '   5  Review or apply password aging\n   6  Install security tools\n'
+    printf '   7  Upgrade packages\n   8  Initialize an AIDE baseline\n'
+    printf '\n%s%s  Recovery & access%s\n' "$accent" "$recover" "$reset"
+    printf '   9  Restore a recorded run\n  10  Confirm a new SSH session\n'
+    printf '\n%s  11  Help     0  Exit%s\n\n' "$bold" "$reset"
+}
+
 # Interactive menu builds the same validated arguments as the non-interactive CLI.
 interactive_menu() {
     local choice role controls access admin source users mode run_id confirm
     MENU_ARGS=()
     while :; do
-        cat <<'MENU'
-
-Aureum CIS Hardening
-  1) Audit this host (read-only)
-  2) Preview a hardening plan (dry-run)
-  3) Apply selected host controls
-  4) Change SSH, MFA or firewall access
-  5) Review or apply 90-day password aging
-  6) Install supporting security tools
-  7) Upgrade packages
-  8) Initialize an AIDE baseline
-  9) Restore a recorded run
- 10) Confirm access from a second SSH session
- 11) Show help and safety notes
-  0) Exit
-MENU
+        render_menu
         read -r -p 'Choice: ' choice || return 2
         case $choice in
             1) MENU_ARGS=(--audit); return 0 ;;
             2|3)
                 read -r -p 'Host role [server/router] (server): ' role || return 2
-                read -r -p 'Controls (sysctl,permissions): ' controls || return 2
+                printf '%s\n' 'Available controls: sysctl, permissions, auditd, fail2ban, pwquality, updates, clamav, aide.'
+                read -r -p 'Comma-separated controls (sysctl,permissions): ' controls || return 2
                 role=${role:-server}
                 controls=${controls:-sysctl,permissions}
                 if [[ $choice == 2 ]]; then
@@ -1258,6 +1269,7 @@ MENU
                 read -r -p 'Mode [dry-run/apply] (dry-run): ' mode || return 2
                 read -r -p 'Local human accounts, comma separated: ' users || return 2
                 mode=${mode:-dry-run}
+                case $mode in dry-run|apply) ;; *) say 'Choose dry-run or apply.'; continue ;; esac
                 MENU_ARGS=("--$mode" --password-expiry-days 90 --users "$users")
                 if [[ $mode == apply ]]; then
                     printf '%s\n' 'A password older than 90 days may become due immediately. Review MFA paths first.'
@@ -1294,6 +1306,7 @@ MENU
 
 main() {
     PATH=/usr/sbin:/usr/bin:/sbin:/bin
+    local menu_locale=${LC_ALL:-${LC_CTYPE:-${LANG:-C}}}
     export PATH LC_ALL=C
     unset CDPATH
     set -o pipefail
@@ -1301,13 +1314,27 @@ main() {
     parse "$@" || result=$?
     if ((result == 10)); then return 0; fi
     ((result == 0)) || return "$result"
+    if [[ -t 0 && -t 1 ]] && { (( $# == 0 )) || [[ $# == 1 && $1 == --no-animation ]]; }; then
+        INTERACTIVE=1
+    fi
     if ((INTERACTIVE)); then
         [[ -t 0 && -t 1 ]] || { die_usage 'Interactive mode requires a terminal'; return 2; }
-        interactive_menu || result=$?
-        if ((result == 10)); then return 0; fi
-        ((result == 0)) || return "$result"
-        INTERACTIVE=0
-        parse "${MENU_ARGS[@]}" || return $?
+        while :; do
+            result=0
+            interactive_menu || result=$?
+            if ((result == 10)); then return 0; fi
+            ((result == 0)) || return "$result"
+            ((ANIMATION)) || MENU_ARGS+=(--no-animation)
+            # Each operation gets fresh counters, traps and transaction state.
+            ( INTERACTIVE=0; main "${MENU_ARGS[@]}" ) || result=$?
+            case $result in
+                0) say 'Operation complete.' ;;
+                3) say 'Review the findings above.' ;;
+                130|143) return "$result" ;;
+                *) say "Operation stopped (exit $result). See the message above." ;;
+            esac
+            read -r -p 'Press Enter to return to the menu: ' || return 0
+        done
     fi
     preflight || return $?
     trap cleanup EXIT

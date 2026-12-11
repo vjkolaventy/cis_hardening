@@ -30,3 +30,15 @@ interactive_menu <<< $'9\n20261211T010101Z-abcdef12\nRESTORE\n' >/dev/null
 [[ ${MENU_ARGS[*]} == '--restore 20261211T010101Z-abcdef12' ]]
 
 printf '%s\n' 'ok - interactive menu choices and cancellation'
+
+# Exercise the real entry point with a pseudo-terminal and bounded runtime.
+session=$(printf '2\ninvalid\n\n\n0\n' | TERM=xterm LANG=C.UTF-8 timeout 15 \
+    script -qec './cis_hardening.sh' /dev/null)
+[[ $session == *'◎  Review & plan'* && $session == *$'\e[1;36m'* ]]
+[[ $session == *'Invalid role'* && $session == *'Press Enter to return'* ]]
+[[ $session != *'CHECK   sysctl'* ]]
+
+session=$(printf '0\n' | TERM=dumb LANG=C NO_COLOR=1 timeout 15 \
+    script -qec './cis_hardening.sh' /dev/null)
+[[ $session == *'Review & plan'* && $session != *$'\e'* && $session != *'◎'* ]]
+printf '%s\n' 'ok - default terminal launch, styling and return to menu'

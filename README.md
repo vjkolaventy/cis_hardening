@@ -21,7 +21,7 @@ chmod 0755 cis_hardening.sh
 sudo ./cis_hardening.sh --audit
 ```
 
-Audit is the default and does not change host configuration. It reports findings with the `REVIEW` label. A completed audit can return status 3 when findings, missing prerequisites or operator checks remain. Exit status 0 means the requested operation completed without reported review items; it is not a compliance certification.
+With redirected input or output, audit is the default. Audit does not change host configuration. It reports findings with the `REVIEW` label. A completed audit can return status 3 when findings, missing prerequisites or operator checks remain. Exit status 0 means the requested operation completed without reported review items; it is not a compliance certification.
 
 Use dry-run to show the selected apply plan while inspecting the host:
 
@@ -92,17 +92,13 @@ The install-tools set supplies dependencies for the listed controls, including `
 
 AIDE initialization creates an integrity baseline. Run it only after establishing that the host is in a trusted state. Configuration restore preserves the baseline; initialization refuses to overwrite an existing one. ClamAV scheduling records results in the system journal; delivery to a monitored destination must be configured separately.
 
-## Terminal behavior
+## Terminal menu
 
-For an interactive session, run:
+Run `sudo ./cis_hardening.sh` in a terminal to open the menu. Choose **1** to audit, **2** to preview a plan, or **0** to exit. After an operation, press Enter to return to the menu. Changes use the same validation and confirmation steps as before.
 
-```bash
-sudo ./cis_hardening.sh --interactive
-```
+Menu headings use color on supported terminals and icons in UTF-8 locales. Set `NO_COLOR=1` for plain colors or use `--no-animation` to disable the spinner.
 
-Choose the read-only audit or dry-run first. The apply choices prompt for the needed values and confirmation. Invalid inputs are rejected before host changes; use `--help` to see the corresponding command-line options.
-
-Animations are shown only in an interactive terminal that supports them. Disable them with `--no-animation`; pipes, redirected output, non-interactive runs and dumb terminals do not display animations. `--interactive` opens a terminal menu for the existing audit, dry-run, controls, access, password aging, package, AIDE and recovery operations. Use it alone or with `--no-animation`. The menu uses the same validation and host checks as the command-line options. Changes require an explicit confirmation in the menu; access changes still require confirmation from a second SSH session.
+An explicit operation such as `--audit` runs directly and returns its exit status. With no arguments and redirected input or output, the script runs a read-only audit. `--interactive` explicitly requires a terminal.
 
 ## Existing v1 installations
 
