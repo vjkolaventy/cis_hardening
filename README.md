@@ -94,7 +94,15 @@ AIDE initialization creates an integrity baseline. Run it only after establishin
 
 ## Terminal behavior
 
-Animations are shown only in an interactive terminal that supports them. Disable them with `--no-animation`; pipes, redirected output, non-interactive runs and dumb terminals do not display animations. `--interactive` prompts for the operation mode and requires a terminal.
+For an interactive session, run:
+
+```bash
+sudo ./cis_hardening.sh --interactive
+```
+
+Choose the read-only audit or dry-run first. The apply choices prompt for the needed values and confirmation. Invalid inputs are rejected before host changes; use `--help` to see the corresponding command-line options.
+
+Animations are shown only in an interactive terminal that supports them. Disable them with `--no-animation`; pipes, redirected output, non-interactive runs and dumb terminals do not display animations. `--interactive` opens a terminal menu for the existing audit, dry-run, controls, access, password aging, package, AIDE and recovery operations. Use it alone or with `--no-animation`. The menu uses the same validation and host checks as the command-line options. Changes require an explicit confirmation in the menu; access changes still require confirmation from a second SSH session.
 
 ## Existing v1 installations
 
