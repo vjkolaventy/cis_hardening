@@ -419,6 +419,13 @@ FILE_MODE[$F_MODPROBE]=0644
 
 pkg_installed() { [[ -n ${PKG[$1]:-} ]]; }
 
+# cat that prints nothing when a glob matched no files. A bare "cat" with no
+# arguments would read the terminal and hang (nullglob is on).
+cat_files() { (($#)) || return 0; cat -- "$@" 2>/dev/null; }
+
+FACT_STEP_CB="" # optional function told which facts are being collected (TUI splash)
+fact_step() { [[ -n $FACT_STEP_CB ]] && "$FACT_STEP_CB" "$1"; return 0; }
+
 load_pkgs() {
     PKG=()
     local n s
@@ -431,7 +438,7 @@ load_sshd() {
     SSHD=() SSH_PORTS=() SSHD_STATE=absent
     have sshd || [[ -x /usr/sbin/sshd ]] || return 0
     local out k v
-    if ! out=$(/usr/sbin/sshd -T -C user=root,host=localhost,addr=127.0.0.1 2>/dev/null); then
+    if ! out=$(timeout 15 /usr/sbin/sshd -T -C user=root,host=localhost,addr=127.0.0.1 2>/dev/null); then
         SSHD_STATE=error
         return 0
     fi
@@ -455,6 +462,7 @@ load_sysctl_cfg() {
     # /etc/sysctl.conf is read last by procps when not linked as 99-sysctl.conf
     [[ -f /etc/sysctl.conf && -z ${pick[99-sysctl.conf]:-} ]] && files+=(/etc/sysctl.conf)
     for f in "${files[@]}"; do
+        [[ -f $f && -r $f ]] || continue # e.g. a dangling 99-sysctl.conf link
         while IFS= read -r line; do
             line=${line%%#*}
             [[ $line == *=* ]] || continue
@@ -467,15 +475,20 @@ load_sysctl_cfg() {
 }
 
 load_caches() {
+    fact_step "installed packages"
     load_pkgs
+    fact_step "SSH daemon settings"
     load_sshd
+    fact_step "kernel parameters"
     load_sysctl_cfg
-    MODCONF=$(modprobe --showconfig 2>/dev/null | grep -E '^(install|blacklist) ')
+    fact_step "kernel module rules"
+    MODCONF=$(timeout 15 modprobe --showconfig 2>/dev/null | grep -E '^(install|blacklist) ')
 }
 
 # Background scan of local filesystems (world-writable, unowned, SUID/SGID).
 fs_scan_start() {
     [[ -n $FS_SCAN_PID ]] && return 0
+    [[ -n $FS_SCAN_FILE ]] && rm -f "$FS_SCAN_FILE"
     FS_SCAN_FILE=$(mktemp /tmp/cis-fsscan.XXXXXX)
     local mounts=()
     mapfile -t mounts < <(findmnt -rn -o TARGET,FSTYPE 2>/dev/null |
@@ -953,7 +966,7 @@ FIX[mount]="Adds the missing options to the /etc/fstab entry (or a systemd drop-
 
 # ---- 1.3 AppArmor ---------------------------------------------------------------
 aa_stats() {
-    AA_OUT=$(aa-status 2>/dev/null || apparmor_status 2>/dev/null) || return 1
+    AA_OUT=$(timeout 20 aa-status 2>/dev/null || timeout 20 apparmor_status 2>/dev/null) || return 1
     AA_LOADED=$(grep -oE '^[0-9]+ profiles are loaded' <<<"$AA_OUT" | cut -d' ' -f1)
     AA_COMPLAIN=$(grep -oE '^[0-9]+ profiles are in complain mode' <<<"$AA_OUT" | cut -d' ' -f1)
     AA_UNCONF=$(grep -oE '^[0-9]+ processes are unconfined but have a profile defined' <<<"$AA_OUT" | cut -d' ' -f1)
@@ -1151,11 +1164,11 @@ ssh_ports_all() {
     [[ -n ${SSH_CONNECTION:-} ]] && p+=("$(awk '{print $4}' <<<"$SSH_CONNECTION")")
     ((${#p[@]})) && printf '%s\n' "${p[@]}" | sort -un | paste -sd' '
 }
-ufw_added() { UFW_ADDED=$(ufw show added 2>/dev/null); }
+ufw_added() { UFW_ADDED=$(timeout 20 ufw show added 2>/dev/null); }
 audit_x_ufw_active() {
     pkg_installed ufw || { DETAIL="ufw not installed"; return 1; }
     local st
-    st=$(ufw status 2>/dev/null | head -1)
+    st=$(timeout 20 ufw status 2>/dev/null | head -1)
     systemctl is-enabled --quiet ufw 2>/dev/null || { DETAIL="ufw.service not enabled · ${st#Status: }"; return 1; }
     [[ $st == "Status: active" ]] || { DETAIL="firewall inactive"; return 1; }
     DETAIL="active · enabled at boot"
@@ -1596,8 +1609,8 @@ AUDIT_RUNNING="" AUDIT_DISK=""
 declare -A SYSCALLS=()
 load_audit_facts() {
     AUDIT_RUNNING="" AUDIT_DISK="" SYSCALLS=()
-    have auditctl && AUDIT_RUNNING=$(auditctl -l 2>/dev/null)
-    AUDIT_DISK=$(cat "$F_AUDIT_RULES_DIR"/*.rules 2>/dev/null | tr -s ' \t' ' ')
+    have auditctl && AUDIT_RUNNING=$(timeout 10 auditctl -l 2>/dev/null)
+    AUDIT_DISK=$(cat_files "$F_AUDIT_RULES_DIR"/*.rules | tr -s ' \t' ' ')
     if have ausyscall; then
         local a n arch
         for a in b64 b32; do
@@ -1695,8 +1708,8 @@ apply_arule() {
 fix_arule() { echo "Writes the rules to $F_AUDIT_RULES_DIR/50-cis-<key>.rules (unsupported syscalls are filtered for your CPU) and loads them with augenrules."; }
 audit_x_audit_immutable() {
     have auditctl || { DETAIL="auditd not installed"; return 1; }
-    grep -Eq '^\s*-e\s+2' <<<"$(cat "$F_AUDIT_RULES_DIR"/*.rules 2>/dev/null | tail -5)" || { DETAIL="-e 2 is not the last rule"; return 1; }
-    auditctl -s 2>/dev/null | grep -q 'enabled 2' || { DETAIL="configured, locked after reboot"; return 4; }
+    grep -Eq '^\s*-e\s+2' <<<"$(cat_files "$F_AUDIT_RULES_DIR"/*.rules | tail -5)" || { DETAIL="-e 2 is not the last rule"; return 1; }
+    timeout 10 auditctl -s 2>/dev/null | grep -q 'enabled 2' || { DETAIL="configured, locked after reboot"; return 4; }
     DETAIL="audit rules are immutable"
     return 0
 }
@@ -1709,7 +1722,7 @@ FIX[audit_immutable]="Adds '-e 2' in 99-finalize.rules so rules cannot change un
 audit_x_audit_sync() {
     have augenrules || { DETAIL="auditd not installed"; return 1; }
     local out
-    out=$(augenrules --check 2>&1)
+    out=$(timeout 20 augenrules --check 2>&1)
     [[ $out == *"No change"* ]] && { DETAIL="running rules match disk"; return 0; }
     DETAIL="rules on disk differ from running rules"
     return 1
@@ -1919,7 +1932,7 @@ FIX[v1_leftovers]="Undoes v1.0 settings that can break systems: vfat/squashfs bl
 audit_x_fail2ban() {
     pkg_installed fail2ban || { DETAIL="not installed"; return 1; }
     systemctl is-active --quiet fail2ban || { DETAIL="installed, not running"; return 1; }
-    fail2ban-client status sshd >/dev/null 2>&1 || { DETAIL="sshd jail not active"; return 1; }
+    timeout 10 fail2ban-client status sshd >/dev/null 2>&1 || { DETAIL="sshd jail not active"; return 1; }
     DETAIL="sshd jail active"
     return 0
 }
@@ -2366,7 +2379,9 @@ audit_one() {
 
 prepare_facts() {
     load_caches
+    fact_step "audit rules"
     load_audit_facts
+    fact_step "filesystem scan"
     fs_scan_start
 }
 
@@ -2543,9 +2558,10 @@ colorize_plan() {
 combined_plan() { cat "$RUN_DIR"/plan/*.txt 2>/dev/null | awk 'NR>1 && /^▶/ {print ""} {print}'; }
 
 cli_scan() {
-    prepare_facts
+    # stdin is /dev/null for every check so no tool can ever wait on the terminal
+    prepare_facts </dev/null
     local i
-    for ((i = 0; i < NCTL; i++)); do audit_one "$i"; done
+    for ((i = 0; i < NCTL; i++)); do audit_one "$i" </dev/null; done
     compute_score
 }
 
@@ -2640,7 +2656,9 @@ BUTTONS=("▶ Audit" "◇ Dry run" "✦ Apply" "◈ Profile" "≡ Settings" "? H
 SPIN=(⠋ ⠙ ⠹ ⠸ ⠼ ⠴ ⠦ ⠧ ⠇ ⠏)
 GCOL=(196 202 208 214 220 226 190 154 118 82 46)
 HG256=(199 163 164 128 129 93 99 63 69 33 39 38 44 43 49)
-SPLG=(213 207 171 135 99 63 69 75 81 87 81 75 69 63 99 135 171 207)
+GOLD256=(136 178 220 221 222 229 230 229 222 221 220 178) # dark gold → shine → dark gold
+GOLDBAR=(136 136 178 178 220 220 221 222 222 228 229)
+GOLDSEQ=() GOLD_DIV=4
 HDR="" HDR_COLS=0
 
 tui_strings() {
@@ -2673,7 +2691,13 @@ c() { CC="${E}0;38;5;${1};48;5;${2:-$P_BG}m"; }      # colour pair → CC
 cb() { CC="${E}0;1;38;5;${1};48;5;${2:-$P_BG}m"; }   # bold
 
 tui_size() {
-    LINES=$(tput lines 2>/dev/null || echo 24) COLS=$(tput cols 2>/dev/null || echo 80)
+    local sz
+    sz=$(stty size 2>/dev/null) # asks the terminal on stdin, so it works whatever stdout/stderr are
+    if [[ $sz =~ ^([0-9]+)\ ([0-9]+)$ ]] && ((BASH_REMATCH[1] > 0 && BASH_REMATCH[2] > 0)); then
+        LINES=${BASH_REMATCH[1]} COLS=${BASH_REMATCH[2]}
+    else
+        LINES=$(tput lines 2>/dev/null || echo 24) COLS=$(tput cols 2>/dev/null || echo 80)
+    fi
     LIW=$((COLS * 46 / 100))
     ((LIW < 44)) && LIW=44
     RIW=$((COLS - 3 - LIW))
@@ -2681,18 +2705,31 @@ tui_size() {
     HDR_COLS=0
 }
 
+TUI_ACTIVE=0 TUI_ERR=""
 tui_init() {
     TTY_SAVED=$(stty -g)
     stty -echo -icanon 2>/dev/null
+    # Anything a tool prints on stderr would scribble over the screen: keep it in a log instead.
+    TUI_ERR=$(mktemp /tmp/cis-hardening-tui.XXXXXX) && exec 3>&2 2>>"$TUI_ERR"
+    TUI_ACTIVE=1
     printf '\e[?1049h\e[?25l\e[?7l\e[?1000l'
     tui_strings
     tui_size
     trap 'RESIZED=1' WINCH
-    trap 'tui_end; exit 130' INT TERM
+    trap 'tui_end; exit 130' INT TERM HUP
 }
 tui_end() {
+    ((TUI_ACTIVE)) || return 0
+    TUI_ACTIVE=0
+    splash_bg_stop
     printf '\e[0m\e[?7h\e[?25h\e[?1049l'
     [[ -n ${TTY_SAVED:-} ]] && stty "$TTY_SAVED" 2>/dev/null
+    [[ -n $TUI_ERR ]] && exec 2>&3 3>&-
+    if [[ -s $TUI_ERR ]]; then
+        printf '%s\n' "${GRY}Diagnostics from system tools were saved to $TUI_ERR${R}"
+    else
+        [[ -n $TUI_ERR ]] && rm -f "$TUI_ERR"
+    fi
 }
 
 read_key() { # [timeout] → KEY
@@ -3203,73 +3240,171 @@ build_logo() {
         LOGO+=("$line")
     done
 }
-SPL_PHASE=0 SPL_LAST=0 SCAN_I=0 SCAN_LABEL="" TICKER=()
+SPL_PHASE=0 SPL_T0=0 SPL_FILE="" SPL_BG_PID="" SPL_CHILD=0
+SCAN_STAGE=facts SCAN_I=0 SCAN_LABEL="" TICKER=()
+build_gold() { # gold gradient steps for the logo → GOLDSEQ (true colour when the terminal has it)
+    GOLDSEQ=()
+    local c
+    if ((TRUECOLOR)); then
+        local stops=(120 82 8 176 128 16 212 175 55 255 215 0 255 232 130 255 248 214) s k r g b up=()
+        for ((s = 0; s < 5; s++)); do
+            for ((k = 0; k < 3; k++)); do
+                r=$((stops[s * 3] + (stops[s * 3 + 3] - stops[s * 3]) * k / 3))
+                g=$((stops[s * 3 + 1] + (stops[s * 3 + 4] - stops[s * 3 + 1]) * k / 3))
+                b=$((stops[s * 3 + 2] + (stops[s * 3 + 5] - stops[s * 3 + 2]) * k / 3))
+                up+=("38;2;$r;$g;$b")
+            done
+        done
+        up+=("38;2;255;248;214")
+        GOLDSEQ=("${up[@]}")
+        for ((k = ${#up[@]} - 2; k > 0; k--)); do GOLDSEQ+=("${up[k]}"); done
+        GOLD_DIV=2
+    else
+        for c in "${GOLD256[@]}"; do GOLDSEQ+=("38;5;$c"); done
+        GOLD_DIV=4
+    fi
+}
+# The splash is drawn by a background process so it keeps moving while the main
+# shell collects facts and runs checks. The main shell passes progress via SPL_FILE.
+splash_set() {
+    local n=${#TICKER[@]} s=0
+    ((n > 4)) && s=$((n - 4))
+    printf '%s\n' "$SCAN_STAGE" "$SCAN_I" "$SCAN_LABEL" "${TICKER[@]:s}" >"$SPL_FILE"
+}
+splash_fact() { SCAN_LABEL="Collecting system facts · $1"; splash_set; }
+splash_bg_start() {
+    splash_bg_stop
+    (
+        SPL_CHILD=1
+        trap 'exit 0' TERM # bash finishes the current frame before it runs the trap
+        while kill -0 $$ 2>/dev/null; do # stop by itself if the main script is gone
+            splash_frame
+            sleep 0.06
+        done
+    ) &
+    SPL_BG_PID=$!
+}
+splash_bg_stop() {
+    [[ -n $SPL_BG_PID ]] || return 0
+    kill "$SPL_BG_PID" 2>/dev/null
+    wait "$SPL_BG_PID" 2>/dev/null
+    SPL_BG_PID=""
+}
 splash_frame() {
-    local now=${EPOCHREALTIME/[.,]/} lw=${#LOGO[0]} x0 y0 r x ch o="" col last
-    ((SPL_PHASE++))
+    local now=${EPOCHREALTIME/[.,]/} lw=${#LOGO[0]} x0 y0 r x ch o="" col last n=${#GOLDSEQ[@]} span ph k
+    if ((SPL_CHILD)); then
+        local st=()
+        mapfile -t st 2>/dev/null <"$SPL_FILE"
+        ((${#st[@]} >= 3)) && { SCAN_STAGE=${st[0]} SCAN_I=${st[1]} SCAN_LABEL=${st[2]}; TICKER=("${st[@]:3}"); }
+    fi
+    SPL_PHASE=$(((now - SPL_T0) / 60000)) # time-based, so every process draws the same frame
+    span=$((n * GOLD_DIV)) ph=$((SPL_PHASE % span))
     x0=$(((COLS - lw) / 2 + 1)) y0=$((LINES / 2 - 8))
     ((y0 < 2)) && y0=2
+    # logo: gold gradient with a highlight that sweeps left to right
     for ((r = 0; r < 5; r++)); do
         o+="${E}$((y0 + r));${x0}H"
         last=""
         for ((x = 0; x < lw; x++)); do
             ch=${LOGO[r]:x:1}
             if [[ $ch == " " ]]; then o+="${E}0;48;5;233m "; last=""; continue; fi
-            col=${SPLG[((x / 2 + r + SPL_PHASE) / 2) % ${#SPLG[@]}]}
-            [[ $col != "$last" ]] && o+="${E}0;38;5;${col};48;5;233m" && last=$col
+            col=${GOLDSEQ[((x + 2 * r + span - ph) / GOLD_DIV) % n]}
+            [[ $col != "$last" ]] && o+="${E}0;${col};48;5;233m" && last=$col
             o+=$ch
         done
     done
-    # reflection
-    o+="${E}$((y0 + 5));${x0}H${E}0;38;5;236;48;5;233m${HLINE:0:lw}"
+    o+="${E}$((y0 + 5));${x0}H${E}0;38;5;94;48;5;233m${HLINE:0:lw}"
     local sub="C I S   H A R D E N I N G   ·   M I S S I O N   C O N T R O L"
     local shown=$((SPL_PHASE * 2))
     ((shown > ${#sub})) && shown=${#sub}
     fit "${sub:0:shown}" ${#sub}
-    o+="${E}$((y0 + 7));$(((COLS - ${#sub}) / 2 + 1))H${E}0;1;38;5;255;48;5;233m$FIT"
+    o+="${E}$((y0 + 7));$(((COLS - ${#sub}) / 2 + 1))H${E}0;1;38;5;230;48;5;233m$FIT"
     local info="v$APP_VERSION  ·  $HOSTNAME  ·  $OS_NAME  ·  $BENCHMARK"
     o+="${E}$((y0 + 9));$(((COLS - ${#info}) / 2 + 1))H${E}0;38;5;245;48;5;233m$info"
-    local pct=0 gw=50
-    ((NCTL)) && pct=$((SCAN_I * 100 / NCTL))
-    tui_gauge "$pct" "$gw" 233
-    o+="${E}$((y0 + 12));$(((COLS - gw - 7) / 2 + 1))H$GAUGE${E}0;1;38;5;231;48;5;233m $(printf '%3d' "$pct")%"
-    fit "${SPIN[SPL_PHASE % 10]}  $SCAN_LABEL" 70
-    o+="${E}$((y0 + 13));$(((COLS - 70) / 2 + 1))H${E}0;38;5;117;48;5;233m$FIT"
-    local t k=0
-    for t in "${TICKER[@]: -4}"; do
+    local gw=50 gx lx spin=${SPIN[SPL_PHASE % 10]}
+    gx=$(((COLS - gw - 7) / 2 + 1)) lx=$(((COLS - 70) / 2 + 1))
+    if [[ $SCAN_STAGE == facts ]]; then
+        # no percentage yet: a gold block sweeps back and forth along the track
+        local seg=12 range p d m bar=""
+        range=$((gw - seg)) p=$((SPL_PHASE * 2 % (2 * range)))
+        ((p > range)) && p=$((2 * range - p))
+        for ((k = 0; k < gw; k++)); do
+            d=$((k - p))
+            if ((d >= 0 && d < seg)); then
+                m=$((d < seg - 1 - d ? d : seg - 1 - d))
+                bar+="${E}0;38;5;${GOLDBAR[m * 2]};48;5;233m█"
+            else
+                bar+="${E}0;38;5;237;48;5;233m░"
+            fi
+        done
+        o+="${E}$((y0 + 12));${gx}H$bar${E}0;48;5;233m     "
+        # label: a highlight runs across the text and the dots count up
+        local dots="..." txt len pos lab="" lc
+        txt="$SCAN_LABEL ${dots:0:SPL_PHASE / 5 % 4}"
+        len=${#SCAN_LABEL}
+        fit "$txt" 66
+        pos=$((SPL_PHASE * 2 % (len + 20) - 6))
+        last=""
+        for ((k = 0; k < 66; k++)); do
+            d=$((k - pos))
+            ((d < 0)) && d=$((-d))
+            if ((d <= 1)); then lc="1;38;5;231"; elif ((d <= 3)); then lc="38;5;229"; else lc="38;5;179"; fi
+            [[ $lc != "$last" ]] && lab+="${E}0;${lc};48;5;233m" && last=$lc
+            lab+=${FIT:k:1}
+        done
+        o+="${E}$((y0 + 13));${lx}H${E}0;1;38;5;220;48;5;233m$spin  $lab${E}0;48;5;233m "
+    else
+        local GCOL=("${GOLDBAR[@]}") pct=0 pt # tui_gauge picks up this gold ramp
+        ((NCTL)) && pct=$((SCAN_I * 100 / NCTL))
+        tui_gauge "$pct" "$gw" 233
+        printf -v pt '%3d' "$pct"
+        o+="${E}$((y0 + 12));${gx}H$GAUGE${E}0;1;38;5;230;48;5;233m $pt%"
+        fit "$SCAN_LABEL" 66
+        o+="${E}$((y0 + 13));${lx}H${E}0;1;38;5;220;48;5;233m$spin  ${E}0;38;5;250;48;5;233m$FIT "
+    fi
+    local t
+    k=0
+    for t in "${TICKER[@]}"; do
+        ((k >= 4)) && break
         fit "${t:2}" 66
-        status_glyph "${t:0:1}"
-        case ${t:0:1} in p) SG="✔" SGC=84 ;; f) SG="✘" SGC=203 ;; m) SG="◆" SGC=221 ;; n) SG="○" SGC=242 ;; r) SG="↻" SGC=87 ;; esac
-        o+="${E}$((y0 + 15 + k));$(((COLS - 70) / 2 + 1))H${E}0;38;5;${SGC};48;5;233m  $SG ${E}0;38;5;$((240 + k * 3));48;5;233m$FIT"
+        case ${t:0:1} in p) SG="✔" SGC=84 ;; f) SG="✘" SGC=203 ;; m) SG="◆" SGC=221 ;; r) SG="↻" SGC=87 ;; *) SG="○" SGC=242 ;; esac
+        o+="${E}$((y0 + 15 + k));${lx}H${E}0;38;5;${SGC};48;5;233m  $SG ${E}0;38;5;$((240 + k * 3));48;5;233m$FIT"
         ((k++))
     done
     printf '%s' "$o"
-    SPL_LAST=$now
 }
-splash_tick() { splash_frame; sleep 0.05; }
-tui_scan() { # full audit with animated splash
+tui_scan() { # full audit behind the animated splash
     printf '%s\e[2J' "${E}0;48;5;233m"
     build_logo
-    SCAN_I=0 SCAN_LABEL="Collecting system facts…" TICKER=()
-    splash_frame
-    ANIM_CB=splash_tick
+    build_gold
+    [[ -n $SPL_FILE ]] || SPL_FILE=$(mktemp /tmp/cis-splash.XXXXXX)
+    SPL_T0=${EPOCHREALTIME/[.,]/}
+    SCAN_STAGE=facts SCAN_I=0 SCAN_LABEL="Collecting system facts" TICKER=()
+    splash_set
+    splash_bg_start
+    ANIM_CB="" FACT_STEP_CB=splash_fact
     FS_SCANNED=0 FS_SCAN_PID=""
-    bg_wait sleep 0.4
-    prepare_facts
-    local i last=0 now st
+    # stdin is /dev/null for every check so no tool can ever wait on the terminal
+    prepare_facts </dev/null
+    FACT_STEP_CB=""
+    while ((${EPOCHREALTIME/[.,]/} - SPL_T0 < 1200000)); do sleep 0.05; done # let the intro play
+    SCAN_STAGE=scan
+    local i st n s
     for ((i = 0; i < NCTL; i++)); do
         SCAN_I=$i SCAN_LABEL="${C_ID[i]}  ${C_TITLE[i]}"
-        audit_one "$i"
+        splash_set
+        audit_one "$i" </dev/null
         st=${C_STATUS[i]}
         case $st in pass) st=p ;; fail) st=f ;; manual) st=m ;; na) st=n ;; pend) st=r ;; *) st=n ;; esac
         TICKER+=("$st ${C_ID[i]}  ${C_TITLE[i]}")
-        now=${EPOCHREALTIME/[.,]/}
-        ((now - last > 45000)) && { splash_frame; last=$now; }
     done
-    SCAN_I=$NCTL SCAN_LABEL="Scan complete"
+    splash_bg_stop
+    n=${#TICKER[@]} s=0
+    ((n > 4)) && s=$((n - 4))
+    TICKER=("${TICKER[@]:s}")
+    SCAN_STAGE=scan SCAN_I=$NCTL SCAN_LABEL="Scan complete"
     splash_frame
     sleep 0.35
-    ANIM_CB=""
     compute_score
 }
 animate_score() { # from → to
@@ -3380,8 +3515,8 @@ run_ui() { # mode (apply|dry) — runs SEL_ORDER
         draw_run
         ANIM_CB=run_tick
         FS_SCANNED=0 FS_SCAN_PID=""
-        prepare_facts
-        for ((i = 0; i < NCTL; i++)); do audit_one "$i"; ((i % 10)) || draw_run; done
+        prepare_facts </dev/null
+        for ((i = 0; i < NCTL; i++)); do audit_one "$i" </dev/null; ((i % 10)) || draw_run; done
         ANIM_CB=""
         compute_score
     fi
@@ -3550,7 +3685,7 @@ control_menu() {
     list_dialog "${C_ID[i]}  ${C_TITLE[i]:0:40}" "${items[@]}" || return
     case $LIST in
         0) toggle_row ;;
-        1) load_caches; load_audit_facts; audit_one "$i"; compute_score; SCORE_SHOWN=$SCORE; flash "${C_ID[i]} → ${C_STATUS[i]}" ;;
+        1) load_caches </dev/null; load_audit_facts </dev/null; audit_one "$i" </dev/null; compute_score; SCORE_SHOWN=$SCORE; flash "${C_ID[i]} → ${C_STATUS[i]}" ;;
         2) selectable "$i" || { flash "Review only — nothing to apply"; return; }; SEL_ORDER=("$i"); run_ui dry ;;
         3) selectable "$i" || { flash "Review only — nothing to apply"; return; }
             local keep=("${C_SEL[@]}") k
@@ -3657,10 +3792,21 @@ ensure_utf8() {
     esac
 }
 
+cleanup_exit() {
+    splash_bg_stop
+    if [[ -n $FS_SCAN_PID ]] && kill -0 "$FS_SCAN_PID" 2>/dev/null; then
+        pkill -P "$FS_SCAN_PID" 2>/dev/null
+        kill "$FS_SCAN_PID" 2>/dev/null
+    fi
+    [[ -n $FS_SCAN_FILE ]] && rm -f "$FS_SCAN_FILE"
+    [[ -n $SPL_FILE ]] && rm -f "$SPL_FILE"
+    return 0
+}
+
 main() {
     ensure_utf8
     tui_strings
-    trap '[[ -n $FS_SCAN_FILE ]] && rm -f "$FS_SCAN_FILE"' EXIT
+    trap cleanup_exit EXIT
     parse_args "$@"
     setup_colors
     [[ $MODE == help ]] && { usage; exit 0; }
