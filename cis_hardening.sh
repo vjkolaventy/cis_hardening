@@ -774,13 +774,15 @@ access_transaction() {
         [[ -d /etc/ssh/sshd_config.d ]] || return 1
         if [[ $ACCESS == mfa ]] && ! mfa_ready; then
             # Offer conversion only for a single standard common-auth include.
-            [[ -t 0 && -t 1 ]] && canonical_pam /etc/pam.d/sshd &&
-                [[ $(grep -Ec '^[[:space:]]*@include[[:space:]]+common-auth[[:space:]]*$' /etc/pam.d/sshd) == 1 ]] ||
-                { fail 'Review the SSH PAM stack and OTP enrollment before enabling MFA'; return 1; }
+            if [[ ! -t 0 || ! -t 1 ]] || ! canonical_pam /etc/pam.d/sshd ||
+                [[ $(grep -Ec '^[[:space:]]*@include[[:space:]]+common-auth[[:space:]]*$' /etc/pam.d/sshd) != 1 ]]; then
+                fail 'Review the SSH PAM stack and OTP enrollment before enabling MFA'; return 1
+            fi
             pam_candidate=$(sed -E 's/^[[:space:]]*@include[[:space:]]+common-auth[[:space:]]*$/auth required pam_google_authenticator.so/' /etc/pam.d/sshd) || return 1
             TMPFILE=$(mktemp "$STATE/.pam-preview.XXXXXXXX") || return 1
-            printf '%s\n' "$pam_candidate" > "$TMPFILE" && mfa_ready "$TMPFILE" || {
-                fail 'Every explicit AllowUsers account needs verified key and OTP enrollment, and a supported PAM stack'; return 1; }
+            if ! printf '%s\n' "$pam_candidate" > "$TMPFILE" || ! mfa_ready "$TMPFILE"; then
+                fail 'Every explicit AllowUsers account needs verified key and OTP enrollment, and a supported PAM stack'; return 1
+            fi
             rm -- "$TMPFILE" || return 1
             TMPFILE=''
             printf 'Replace the SSH password PAM include with required OTP under watchdog protection? Type MFA: '
@@ -1380,6 +1382,8 @@ platform_run() {
             write_config "$path" 644 "auth required pam_wheel.so use_uid group=$group"$'\n'"$content" ;;
         grub)
             [[ -f /boot/grub/grub.cfg ]] && have update-grub || return 1
+            # GRUB expands its existing arguments when it sources this drop-in.
+            # shellcheck disable=SC2016
             snapshot file /boot/grub/grub.cfg &&
                 write_config /etc/default/grub.d/91-cis-audit.cfg 644 'GRUB_CMDLINE_LINUX="$GRUB_CMDLINE_LINUX audit=1"' &&
                 update-grub && chown root:root /boot/grub/grub.cfg && chmod 600 /boot/grub/grub.cfg ;;
