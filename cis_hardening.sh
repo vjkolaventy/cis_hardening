@@ -28,9 +28,9 @@ Aureum CIS Hardening 2.0 | Debian 12/13 and Ubuntu 22.04/24.04/26.04 LTS
   cis_hardening.sh --restore RUN_ID            Restore tracked host configuration
   cis_hardening.sh --apply --install-tools | --apply --upgrade | --apply --init-aide
   cis_hardening.sh --dry-run|--apply --password-expiry-days 90 --users alice,bob
-  cis_hardening.sh --help | --version
+  cis_hardening.sh --interactive [--no-animation]\n  cis_hardening.sh --help | --version
 
-Audit is read-only. Dry-run prints the selected plan and inspects the host.
+Interactive mode opens a menu for the supported operations in a terminal.\nAudit is read-only. Dry-run prints the selected plan and inspects the host.
 Apply defaults to sysctl and permissions. Other controls require selection.
 Access changes revert after five minutes unless confirmed from a new session.
 Firewall adds SSH allowances only to an active UFW. SSH applies a key-only
@@ -114,6 +114,9 @@ parse() {
         fi
     elif [[ -n $ADMIN || -n $SOURCE ]]; then
         die_usage '--admin/--source require --access'; return 2
+    fi
+    if ((INTERACTIVE)) && { ((MODE_ARG || CONTROL_ARG || ROLE_ARG)) || [[ -n $ACTION || -n $AUDIT_LOGS ]]; }; then
+        die_usage 'Use --interactive alone (optionally with --no-animation)'; return 2
     fi
 }
 
@@ -1201,20 +1204,110 @@ run_controls() {
         stop_animation
     done
 }
+# Interactive menu builds the same validated arguments as the non-interactive CLI.
+interactive_menu() {
+    local choice role controls access admin source users mode run_id confirm
+    MENU_ARGS=()
+    while :; do
+        cat <<'MENU'
+
+Aureum CIS Hardening
+  1) Audit this host (read-only)
+  2) Preview a hardening plan (dry-run)
+  3) Apply selected host controls
+  4) Change SSH, MFA or firewall access
+  5) Review or apply 90-day password aging
+  6) Install supporting security tools
+  7) Upgrade packages
+  8) Initialize an AIDE baseline
+  9) Restore a recorded run
+ 10) Confirm access from a second SSH session
+ 11) Show help and safety notes
+  0) Exit
+MENU
+        read -r -p 'Choice: ' choice || return 2
+        case $choice in
+            1) MENU_ARGS=(--audit); return 0 ;;
+            2|3)
+                read -r -p 'Host role [server/router] (server): ' role || return 2
+                read -r -p 'Controls (sysctl,permissions): ' controls || return 2
+                role=${role:-server}
+                controls=${controls:-sysctl,permissions}
+                if [[ $choice == 2 ]]; then
+                    MENU_ARGS=(--dry-run --role "$role" --controls "$controls")
+                else
+                    printf 'Apply controls %s to the %s host. Review backups and console access first.\n' "$controls" "$role"
+                    read -r -p 'Type APPLY to proceed: ' confirm || return 2
+                    [[ $confirm == APPLY ]] || continue
+                    MENU_ARGS=(--apply --role "$role" --controls "$controls")
+                fi
+                return 0 ;;
+            4)
+                read -r -p 'Access change [ssh/mfa/firewall]: ' access || return 2
+                read -r -p 'Non-root sudo administrator: ' admin || return 2
+                MENU_ARGS=(--apply --access "$access" --admin "$admin")
+                if [[ $access == firewall ]]; then
+                    read -r -p 'Management source CIDR: ' source || return 2
+                    MENU_ARGS+=(--source "$source")
+                fi
+                printf '%s\n' 'Access changes require a live SSH administrator session and a second session to confirm.'
+                read -r -p 'Type APPLY to proceed: ' confirm || return 2
+                [[ $confirm == APPLY ]] || continue
+                return 0 ;;
+            5)
+                read -r -p 'Mode [dry-run/apply] (dry-run): ' mode || return 2
+                read -r -p 'Local human accounts, comma separated: ' users || return 2
+                mode=${mode:-dry-run}
+                MENU_ARGS=("--$mode" --password-expiry-days 90 --users "$users")
+                if [[ $mode == apply ]]; then
+                    printf '%s\n' 'A password older than 90 days may become due immediately. Review MFA paths first.'
+                    read -r -p 'Type APPLY to proceed: ' confirm || return 2
+                    [[ $confirm == APPLY ]] || continue
+                fi
+                return 0 ;;
+            6|7|8)
+                case $choice in
+                    6) MENU_ARGS=(--apply --install-tools) ;;
+                    7) MENU_ARGS=(--apply --upgrade) ;;
+                    8) MENU_ARGS=(--apply --init-aide) ;;
+                esac
+                printf 'Selected %s. Package operations have no package rollback; AIDE baselines are retained.\n' "${MENU_ARGS[1]}"
+                read -r -p 'Type APPLY to proceed: ' confirm || return 2
+                [[ $confirm == APPLY ]] || continue
+                return 0 ;;
+            9|10)
+                read -r -p 'Recorded run ID: ' run_id || return 2
+                if [[ $choice == 9 ]]; then
+                    MENU_ARGS=(--restore "$run_id")
+                    read -r -p 'Type RESTORE to proceed: ' confirm || return 2
+                    [[ $confirm == RESTORE ]] || continue
+                else
+                    MENU_ARGS=(--confirm-access "$run_id")
+                fi
+                return 0 ;;
+            11) usage ;;
+            0) return 10 ;;
+            *) printf '%s\n' 'Choose a listed number.' ;;
+        esac
+    done
+}
+
 main() {
     PATH=/usr/sbin:/usr/bin:/sbin:/bin
     export PATH LC_ALL=C
     unset CDPATH
     set -o pipefail
-    local result=0 legacy pending choice
+    local result=0 legacy pending
     parse "$@" || result=$?
     if ((result == 10)); then return 0; fi
     ((result == 0)) || return "$result"
-    if ((INTERACTIVE && MODE_ARG == 0)); then
+    if ((INTERACTIVE)); then
         [[ -t 0 && -t 1 ]] || { die_usage 'Interactive mode requires a terminal'; return 2; }
-        printf 'Mode [audit/dry-run/apply] (%s): ' "$MODE"
-        read -r choice || return 2
-        case $choice in '') ;; audit|dry-run|apply) MODE=$choice ;; *) return 2 ;; esac
+        interactive_menu || result=$?
+        if ((result == 10)); then return 0; fi
+        ((result == 0)) || return "$result"
+        INTERACTIVE=0
+        parse "${MENU_ARGS[@]}" || return $?
     fi
     preflight || return $?
     trap cleanup EXIT
