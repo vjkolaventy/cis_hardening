@@ -53,6 +53,9 @@ Run it with `sudo` from your normal admin account (not a root login) — the scr
 | <kbd>a</kbd> <kbd>d</kbd> <kbd>x</kbd> | audit · dry run · apply |
 | <kbd>p</kbd> <kbd>s</kbd> <kbd>/</kbd> <kbd>h</kbd> | profile · settings · find a control · show controls outside your profile |
 | <kbd>?</kbd> <kbd>q</kbd> | help · quit |
+| <kbd>n</kbd> (in a plan or report) | jump to the next control that had a problem |
+
+**Settings → Admin account** lists every account with root rights (UID 0, the `sudo`, `wheel` and `admin` groups, and sudoers rules) and lets you choose which one is your admin account. If a dry run or apply hits a problem, the plan lists the affected controls first, with the reason.
 
 Status icons: ✔ pass · ✘ fail · ◆ review (manual check) · ○ not applicable · ↻ configured, active after reboot · ⚠ has side effects.
 
@@ -72,6 +75,7 @@ Status icons: ✔ pass · ✘ fail · ◆ review (manual check) · ○ not appli
 --email ADDR      alerts for Fail2Ban / auditd / chkrootkit (default root)
 --ports LIST      extra UFW ports, e.g. 80/tcp,443/tcp,51820/udp
 --ssh-group NAME  SSH allow-group (default sshusers)
+--admin USER      your non-root admin account (default: the user who ran sudo)
 --outgoing P      UFW outgoing policy: allow (default) | deny
 --report FILE     also write the audit / plan to a plain-text file
 --force           allow apply on an unsupported OS or in a container

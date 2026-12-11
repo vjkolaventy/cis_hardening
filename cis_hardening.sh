@@ -80,7 +80,7 @@ setup_colors() {
 have() { command -v "$1" >/dev/null 2>&1; }
 say() { printf '%s\n' "$*"; }
 warn() { printf '%s⚠  %s%s\n' "$YEL" "$*" "$R" >&2; }
-die() { printf '%s✘  %s%s\n' "$RED" "$*" "$R" >&2; exit "${2:-1}"; }
+die() { printf '%s✘  %s%s\n' "$RED" "$1" "$R" >&2; exit "${2:-1}"; } # message [exit code]
 ts() { printf '%(%F %T)T' -1; }
 logline() { [[ $RUN_LOG != /dev/null ]] && printf '[%s] %s\n' "$(ts)" "$*" >>"$RUN_LOG"; return 0; }
 
@@ -130,6 +130,8 @@ ${BLD}OPTIONS${R}
       --email ADDR      address for security notifications (default: root)
       --ports LIST      extra ports to open in UFW, e.g. 80/tcp,443/tcp
       --ssh-group NAME  group allowed to SSH in (default: sshusers)
+      --admin USER      your non-root admin account (default: the user who ran sudo);
+                        it is kept in the SSH group and guards against lock-out
       --outgoing P      UFW outgoing policy: allow (default) | deny
       --report FILE     also write the audit/dry-run report to FILE (plain text)
       --list            list all controls and exit
@@ -165,6 +167,7 @@ parse_args() {
             --email) ADMIN_EMAIL=${2:-root}; shift ;;
             --ports) EXTRA_PORTS=${2:-}; shift ;;
             --ssh-group) SSH_GROUP=${2:-sshusers}; shift ;;
+            --admin) ADMIN_USER=${2:-}; shift ;;
             --outgoing) UFW_OUTGOING=${2:-allow}; shift ;;
             --report) REPORT_FILE=${2:-}; shift ;;
             --no-color) NO_COLOR=1 ;;
@@ -179,6 +182,11 @@ parse_args() {
         if [[ -t 0 && -t 1 ]]; then MODE=tui; else MODE=audit; fi
     fi
     [[ $UFW_OUTGOING == @(allow|deny) ]] || die "--outgoing must be allow or deny" 2
+    if [[ -n $ADMIN_USER ]]; then
+        local auid
+        auid=$(id -u "$ADMIN_USER" 2>/dev/null) || die "--admin: no such user '$ADMIN_USER'" 2
+        ((auid != 0)) || die "--admin must be a personal, non-root account" 2
+    fi
     valid_ports "$EXTRA_PORTS" || die "invalid --ports value '$EXTRA_PORTS'" 2
     [[ $ADMIN_EMAIL == root || $ADMIN_EMAIL =~ ^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$ ]] || die "invalid e-mail '$ADMIN_EMAIL'" 2
 }
@@ -1126,8 +1134,8 @@ apply_x_cron_allow() {
     getent group crontab >/dev/null && grp=crontab
     [[ -n $ADMIN_USER ]] && content+=$'\n'$ADMIN_USER
     [[ -f /etc/cron.allow ]] && content=$(sort -u <(printf '%s\n' "$content") /etc/cron.allow)
-    write_file /etc/cron.allow "$content" 0640 "root:$grp"
-    [[ -f /etc/cron.deny ]] && set_mode /etc/cron.deny 0640
+    write_file /etc/cron.allow "$content" 0640 "root:$grp" || return 1
+    if [[ -f /etc/cron.deny ]]; then set_mode /etc/cron.deny 0640; fi
 }
 FIX[cron_allow]="Creates /etc/cron.allow (root + the admin running this script), mode 0640."
 audit_x_at_allow() {
@@ -1158,7 +1166,8 @@ apply_x_wireless() {
         i=$(dirname "$i")
         mods+=("$(basename "$(readlink -f "$i/device/driver/module")")")
     done
-    ((${#mods[@]})) && apply_mod "$(printf '%s\n' "${mods[@]}" | sort -u | paste -sd' ')"
+    ((${#mods[@]})) || return 0
+    apply_mod "$(printf '%s\n' "${mods[@]}" | sort -u | paste -sd' ')"
 }
 FIX[wireless]="Disables the kernel driver module of each wireless interface."
 
@@ -1497,8 +1506,9 @@ audit_x_root_umask() {
 apply_x_root_umask() {
     local f
     for f in /root/.bash_profile /root/.bashrc /root/.profile; do
-        [[ -f $f ]] && [[ -n $(weak_umask_in "$f") ]] && kv_edit "$f" "umask" "umask 0027"
+        if [[ -f $f && -n $(weak_umask_in "$f") ]]; then kv_edit "$f" "umask" "umask 0027" || return 1; fi
     done
+    return 0
 }
 FIX[root_umask]="Changes weak umask lines in root's shell profiles to 0027."
 sys_accounts() { awk -F: -v m="$(uid_min)" '$1!~/^(root|sync|shutdown|halt|nfsnobody)$/ && ($3<m || $3==65534) {print $1":"$7}' /etc/passwd; }
@@ -2460,7 +2470,13 @@ apply_one() {
         arule) apply_arule "${C_ARGS[i]}"; rc=$? ;;
         *) "apply_${C_KIND[i]}" "${C_ARGS[i]}"; rc=$? ;;
     esac
-    [[ $(wc -l <"$PLAN_FILE") -le 1 ]] && note "  = already compliant, nothing to change"
+    if ((rc)); then
+        # A failed step must always say why, and its heading is marked so it stands out in the plan.
+        grep -q '✘' "$PLAN_FILE" || note "  ✘ this step reported a failure (exit code $rc) without giving a reason"
+        sed -i '1s/^▶/✘/' "$PLAN_FILE"
+    elif [[ $(wc -l <"$PLAN_FILE") -le 1 ]]; then
+        note "  = already compliant, nothing to change"
+    fi
     return $rc
 }
 
@@ -2556,10 +2572,31 @@ print_audit_report() {
     say ""
 }
 colorize_plan() {
-    sed -e "s/^▶.*/${BLD}${CYN}&${R}/" -e "s/^\(      +.*\)/${GRN}\1${R}/" -e "s/^\(      -.*\)/${RED}\1${R}/" \
+    sed -e "s/^▶.*/${BLD}${CYN}&${R}/" -e "s/^══.*/${BLD}${MAG}&${R}/" -e "s/^✘ .*/${BLD}&${R}/" \
+        -e "s/^\(      +.*\)/${GRN}\1${R}/" -e "s/^\(      -.*\)/${RED}\1${R}/" \
         -e "s/^\(.*✘.*\)/${RED}\1${R}/" -e "s/^\(.*⚠.*\)/${YEL}\1${R}/" -e "s/^\(  = .*\)/${GRY}\1${R}/"
 }
-combined_plan() { cat "$RUN_DIR"/plan/*.txt 2>/dev/null | awk 'NR>1 && /^▶/ {print ""} {print}'; }
+PLAN_PROBLEMS=0
+combined_plan() { # the whole plan/report; controls that failed are listed first, with the reason
+    local files=("$RUN_DIR"/plan/*.txt) f first bad=()
+    PLAN_PROBLEMS=0
+    ((${#files[@]})) || return 0
+    for f in "${files[@]}"; do
+        IFS= read -r first <"$f"
+        [[ $first == "✘ "* ]] && bad+=("$f")
+    done
+    PLAN_PROBLEMS=${#bad[@]}
+    if ((${#bad[@]})); then
+        echo "══ PROBLEMS (${#bad[@]}) · these controls could not be completed ══"
+        for f in "${bad[@]}"; do
+            head -n 1 "$f"
+            grep -E '^ +(✘|⚠)' "$f" | sed -E 's/^ +/    /'
+        done
+        echo
+        echo "══ DETAILS · every control in the order it runs ══"
+    fi
+    cat "${files[@]}" | awk 'NR>1 && /^(▶|✘) / {print ""} {print}'
+}
 
 cli_scan() {
     # stdin is /dev/null for every check so no tool can ever wait on the terminal
@@ -2588,10 +2625,12 @@ cli_dry_run() {
     local i
     for i in "${SEL_ORDER[@]}"; do apply_one "$i"; done
     finalize_run
-    combined_plan | colorize_plan
+    combined_plan >"$RUN_DIR/report.txt" # not through a pipe: it sets PLAN_PROBLEMS
+    colorize_plan <"$RUN_DIR/report.txt"
     say ""
-    say "  ${BLD}$NSEL control(s) would be applied.${R} Run with ${CYN}--apply${R} (same options) to make these changes."
-    [[ -n $REPORT_FILE ]] && combined_plan >"$REPORT_FILE"
+    say "  ${BLD}$((NSEL - PLAN_PROBLEMS)) control(s) would be applied.${R} Run with ${CYN}--apply${R} (same options) to make these changes."
+    ((PLAN_PROBLEMS)) && say "  ${RED}${BLD}$PLAN_PROBLEMS control(s) have problems${R} — they are listed first, under PROBLEMS, with the reason."
+    [[ -n $REPORT_FILE ]] && cp "$RUN_DIR/report.txt" "$REPORT_FILE"
     rm -rf "$RUN_DIR"
     return 3
 }
@@ -2631,6 +2670,10 @@ cli_apply() {
     combined_plan >"$RUN_DIR/report.txt"
     cli_scan
     say ""
+    if ((PLAN_PROBLEMS)); then
+        say "  ${RED}${BLD}$PLAN_PROBLEMS control(s) had problems:${R}"
+        sed -n '2,/^$/p' "$RUN_DIR/report.txt" | sed 's/^/  /' | colorize_plan
+    fi
     say "  ${BLD}Score${R} $before% → ${BLD}$SCORE%${R}   ${GRN}✔ $CNT_PASS${R} ${RED}✘ $CNT_FAIL${R}"
     say "  Run ID   ${CYN}$RUN_ID${R}   report: $RUN_DIR/report.txt"
     say "  Undo     sudo ./$SCRIPT_NAME --restore $RUN_ID"
@@ -3207,8 +3250,9 @@ list_dialog() {
 }
 # viewer TITLE FILE  (scrollable, colourised plan/report/help)
 viewer() {
-    local title=$1 lines=() top=0 k l cc h w
+    local title=$1 lines=() top=0 k l cc h w probs=() hint
     mapfile -t lines <"$2"
+    for k in "${!lines[@]}"; do [[ ${lines[k]} == "✘ "* ]] && probs+=("$k"); done
     w=$((COLS - 6)) h=$((LINES - 3))
     while true; do
         modal_frame "$w" "$h" "$title" 117
@@ -3217,6 +3261,8 @@ viewer() {
             l=${l//$'\t'/    }
             case $l in
                 ▶*) cc="${E}0;1;38;5;117;48;5;${P_MODAL}m" ;;
+                "✘ "*) cc="${E}0;1;38;5;231;48;5;160m"; l=" $l   ← PROBLEM" ;;
+                "══"*) cc="${E}0;1;38;5;${P_ACC};48;5;${P_MODAL}m" ;;
                 "      +"*) cc="${E}0;38;5;84;48;5;${P_MODAL}m" ;;
                 "      -"*) cc="${E}0;38;5;203;48;5;${P_MODAL}m" ;;
                 "  ✘"* | "    ✘"*) cc="${E}0;38;5;203;48;5;${P_MODAL}m" ;;
@@ -3228,7 +3274,10 @@ viewer() {
             fit "$l" "$MW"
             mput $((MY + k)) "$MX" "$cc$FIT"
         done
-        fit "  ↑↓ PgUp PgDn scroll · q / Esc / Enter close   ($((top + 1))–$((top + MH - 1 < ${#lines[@]} ? top + MH - 1 : ${#lines[@]})) of ${#lines[@]})" "$MW"
+        hint="  ↑↓ PgUp PgDn scroll · "
+        ((${#probs[@]})) && hint+="n next problem · "
+        hint+="q / Esc / Enter close   ($((top + 1))–$((top + MH - 1 < ${#lines[@]} ? top + MH - 1 : ${#lines[@]})) of ${#lines[@]})"
+        fit "$hint" "$MW"
         mput $((MY + MH - 1)) "$MX" "${E}0;38;5;${P_DIM};48;5;${P_MODAL}m$FIT"
         read_key
         case $KEY in
@@ -3238,6 +3287,13 @@ viewer() {
             PGDN) top=$((top + MH - 2)); ((top > ${#lines[@]} - MH + 1)) && top=$((${#lines[@]} - MH + 1)); ((top < 0)) && top=0 ;;
             HOME) top=0 ;;
             END) top=$((${#lines[@]} - MH + 1)); ((top < 0)) && top=0 ;;
+            n | N) # jump to the next failed control (wraps round)
+                if ((${#probs[@]})); then
+                    local nxt=${probs[0]}
+                    for k in "${probs[@]}"; do ((k > top + 1)) && { nxt=$k; break; }; done
+                    top=$((nxt - 1))
+                    ((top < 0)) && top=0
+                fi ;;
             q | ESC | ENTER) return ;;
         esac
     done
@@ -3532,8 +3588,19 @@ run_ui() { # mode (apply|dry) — runs SEL_ORDER
     run_wait $!
     REBOOT_NEEDED=$(cat "$RUN_DIR/reboot" 2>/dev/null || echo 0)
     combined_plan >"$RUN_DIR/report.txt"
-    local ok=0 err=0
-    for ((k = 0; k < n; k++)); do if [[ ${RUN_ST[k]} == err ]]; then ((err++)); else ((ok++)); fi; done
+    local ok=0 err=0 failed="" first_err=-1
+    for ((k = 0; k < n; k++)); do
+        if [[ ${RUN_ST[k]} == err ]]; then
+            ((err++))
+            ((first_err < 0)) && first_err=$k
+            i=${SEL_ORDER[k]}
+            ((err <= 6)) && failed+=$'\n'"!  ✘ ${C_ID[i]}  ${C_TITLE[i]}"
+        else
+            ((ok++))
+        fi
+    done
+    ((err > 6)) && failed+=$'\n'"!    … and $((err - 6)) more"
+    ((first_err >= 0)) && RUN_CUR=$first_err # keep a failed task in view behind the dialog
     if ((!DRY_RUN)); then
         RUN_PHASE_TXT="Verifying: re-running all checks…"
         draw_run
@@ -3547,9 +3614,16 @@ run_ui() { # mode (apply|dry) — runs SEL_ORDER
     RUN_PHASE=done
     local summary
     if ((DRY_RUN)); then
-        summary="#Dry run complete"$'\n'"+$ok control(s) planned, $err with problems."$'\n'"~Open the plan to see every file diff and command."
+        summary="#Dry run complete"$'\n'"$( ((err)) && echo '!' || echo '+')$ok control(s) planned · $err with problems"
+        if ((err)); then
+            summary+=$'\n'$'\n'"Could not be planned:$failed"$'\n'$'\n'"~The plan lists these first, with the reason. Press n in the plan to jump between them."
+        else
+            summary+=$'\n'"~Open the plan to see every file diff and command."
+        fi
     else
-        summary="#Hardening complete"$'\n'"+$ok applied · $err failed   ·   score $before% → $SCORE%"$'\n'"~Run ID $RUN_ID  ·  undo with: sudo ./$SCRIPT_NAME --restore $RUN_ID"
+        summary="#Hardening complete"$'\n'"$( ((err)) && echo '!' || echo '+')$ok applied · $err failed   ·   score $before% → $SCORE%"
+        ((err)) && summary+=$'\n'$'\n'"Failed:$failed"$'\n'"~The report lists these first, with the reason (n jumps between them)."$'\n'
+        summary+=$'\n'"~Run ID $RUN_ID  ·  undo with: sudo ./$SCRIPT_NAME --restore $RUN_ID"
         ((REBOOT_NEEDED)) && summary+=$'\n'"!↻ Reboot to finish (kernel modules / boot parameters)."
         [[ -n ${SSH_CONNECTION:-} ]] && summary+=$'\n'"!Test a NEW SSH login before closing this session."
     fi
@@ -3657,11 +3731,99 @@ action_profile() {
     animate_score "$before" "$SCORE"
     flash "Profile: ${items[LIST]} — selection reset to its failing controls"
 }
+# ---- admin account picker ------------------------------------------------------------
+ADM_USERS=()
+declare -A ADM_WHY=()
+adm_add() { # user reason
+    getent passwd "$1" >/dev/null 2>&1 || return 0
+    [[ -n ${ADM_WHY[$1]+x} ]] || { ADM_USERS+=("$1"); ADM_WHY[$1]=""; }
+    [[ ", ${ADM_WHY[$1]}, " == *", $2, "* ]] || ADM_WHY[$1]=${ADM_WHY[$1]:+${ADM_WHY[$1]}, }$2
+}
+group_members() { # group → member names, including accounts that have it as primary group
+    local ent gid
+    ent=$(getent group "$1" 2>/dev/null) || return 0
+    gid=$(cut -d: -f3 <<<"$ent")
+    {
+        cut -d: -f4 <<<"$ent" | tr ',' '\n'
+        awk -F: -v g="$gid" '$4==g{print $1}' /etc/passwd
+    } | grep -v '^$' | sort -u
+}
+admin_candidates() { # every account with root privileges → ADM_USERS, ADM_WHY
+    ADM_USERS=() ADM_WHY=()
+    local u g line tok f
+    while read -r u; do adm_add "$u" "UID 0"; done < <(awk -F: '$3==0{print $1}' /etc/passwd)
+    for g in sudo wheel admin; do
+        while read -r u; do adm_add "$u" "$g group"; done < <(group_members "$g")
+    done
+    # accounts and groups named in sudoers rules
+    while IFS= read -r f; do
+        [[ -r $f ]] || continue
+        while IFS= read -r line; do
+            line=${line%%#*}
+            [[ $line =~ ^[[:space:]]*(%?[A-Za-z0-9_.-]+)[[:space:]]+[^=]+= ]] || continue
+            tok=${BASH_REMATCH[1]}
+            case $tok in Defaults* | *_Alias | root | %sudo | %wheel | %admin) continue ;; esac
+            if [[ $tok == %* ]]; then
+                while read -r u; do adm_add "$u" "sudoers: $tok"; done < <(group_members "${tok#%}")
+            elif [[ $tok != "${tok^^}" ]]; then # skips ALL and alias names
+                adm_add "$tok" "sudoers rule"
+            fi
+        done <"$f"
+    done < <(sudo_files)
+}
+action_admin() {
+    admin_candidates </dev/null
+    local items=() u home shell pw key shells label n=0 usable=()
+    shells=" $(valid_shells | paste -sd' ') "
+    LIST_DESC=() LIST_NOTE=() LIST_DEFAULT=0
+    for u in "${ADM_USERS[@]}"; do
+        ((n >= 12)) && break
+        IFS=: read -r _ _ _ _ _ home shell < <(getent passwd "$u")
+        case $(passwd -S "$u" 2>/dev/null | awk '{print $2}') in P) pw="set" ;; L) pw="locked" ;; NP) pw="EMPTY" ;; *) pw="unknown" ;; esac
+        key="no"
+        [[ -s $home/.ssh/authorized_keys ]] && key="yes"
+        printf -v label '%-16s %s' "$u" "${ADM_WHY[$u]}"
+        [[ $u == "${SUDO_USER:-}" ]] && label+="  (you)"
+        [[ $u == "$ADMIN_USER" ]] && { label+="  ● current"; LIST_DEFAULT=$n; }
+        items+=("$label")
+        LIST_DESC[n]="Privileges: ${ADM_WHY[$u]}. Home $home · shell $shell · password $pw · SSH key $key. The admin account is kept in the SSH allow group and cron.allow, and is checked before root or SSH passwords are locked, so you cannot lock yourself out."
+        if [[ $(id -u "$u") == 0 ]]; then
+            LIST_NOTE[n]="root cannot be the admin account — choose a personal account"; usable[n]=0
+        elif [[ $shells != *" $shell "* ]]; then
+            LIST_NOTE[n]="No login shell — this account cannot log in, so it cannot be used"; usable[n]=0
+        else
+            LIST_NOTE[n]="Enter makes $u the admin account"; usable[n]=1
+            [[ $pw != set && $key == no ]] && LIST_NOTE[n]+=" · warning: no password and no SSH key"
+        fi
+        ((n++))
+    done
+    if ((n == 0)); then
+        dialog "Admin account" 203 "!No account with root privileges was found." "OK"
+        return
+    fi
+    local title="Admin account · users with sudo, wheel or root rights"
+    ((${#ADM_USERS[@]} > n)) && title+=" (first $n of ${#ADM_USERS[@]})"
+    list_dialog "$title" "${items[@]}" || return
+    u=${ADM_USERS[LIST]}
+    if ((!usable[LIST])); then
+        if [[ $(id -u "$u") == 0 ]]; then
+            dialog "Admin account" 203 "!root cannot be the admin account."$'\n'"Pick a personal account from the list. If there is none, create one:"$'\n'"~  adduser NAME && usermod -aG sudo NAME" "OK"
+        else
+            dialog "Admin account" 203 "!$u has no login shell, so it cannot be used as the admin account." "OK"
+        fi
+        return
+    fi
+    ADMIN_USER=$u
+    # 5.1.4 depends on the admin account: check it again
+    local i
+    for ((i = 0; i < NCTL; i++)); do [[ ${C_ID[i]} == 5.1.4 ]] && audit_one "$i" </dev/null; done
+    flash "Admin account set to $u (${ADM_WHY[$u]})"
+}
 action_settings() {
     local items
     while true; do
         items=("Admin e-mail ........ $ADMIN_EMAIL" "Extra UFW ports ..... ${EXTRA_PORTS:-none}" "SSH allow group ..... $SSH_GROUP"
-            "UFW outgoing ........ $UFW_OUTGOING" "Admin account ....... ${ADMIN_USER:-(none — run via sudo)}" "Done")
+            "UFW outgoing ........ $UFW_OUTGOING" "Admin account ....... ${ADMIN_USER:-(none — Enter to choose)}" "Done")
         draw_main
         list_dialog "Settings" "${items[@]}" || return
         case $LIST in
@@ -3672,7 +3834,7 @@ action_settings() {
             2) input_dialog "SSH allow group" "Only members may log in over SSH (5.1.4):" "$SSH_GROUP" &&
                 { [[ $INPUT =~ ^[a-z_][a-z0-9_-]*$ ]] && SSH_GROUP=$INPUT || flash "Invalid group name"; } ;;
             3) [[ $UFW_OUTGOING == allow ]] && UFW_OUTGOING=deny || UFW_OUTGOING=allow ;;
-            4) flash "The admin account is taken from sudo (\$SUDO_USER)" ;;
+            4) action_admin ;;
             *) return ;;
         esac
     done
