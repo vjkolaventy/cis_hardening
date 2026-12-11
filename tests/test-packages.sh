@@ -32,6 +32,8 @@ echo 'ok - installed AIDE options, package schedule, PAM module and pwscore'
 
 
 # Verify the packaged dialog widget is usable with a real pseudo-terminal.
+# The child Bash process expands PICKED after running the widget.
+# shellcheck disable=SC2016
 dialog_output=$(printf '\n' | SHELL=/bin/bash TERM=xterm timeout 8 script -qec \
     'source /src/cis_hardening.sh; dialog_rows Test single "" "Auto|Select candidates" "Manual|Choose rows" && echo "PICKED=$PICKED"' /dev/null)
 [[ $dialog_output == *PICKED=1* ]]
@@ -48,9 +50,8 @@ PKG
 dpkg-deb --build /fixtures/pkg /fixtures/fixture.deb >/dev/null
 dpkg -i /fixtures/fixture.deb >/dev/null
 apt-mark auto cis-cleanup-fixture >/dev/null
-ACTION=remove-unused
-CLEANUP_SELECTION=auto
-MODE=dry-run
-plan=$(cleanup_packages)
+plan=$(bash /src/cis_hardening.sh --dry-run --remove-unused auto)
 [[ $plan == *'Remv cis-cleanup-fixture '* ]]
+## dpkg-query expands the format string.
+# shellcheck disable=SC2016
 dpkg-query -W -f='${db:Status-Status}' cis-cleanup-fixture | grep -Fx installed

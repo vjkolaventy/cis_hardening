@@ -33,6 +33,8 @@ printf '%s\n' 'ok - interactive menu choices and cancellation'
 
 
 # Verify the Select all button reopens the same checklist with all rows checked.
+# The sourced dialog_rows function invokes this fixture through command lookup.
+# shellcheck disable=SC2317
 dialog() {
     local argv=" $* "
     if [[ $argv == *' telnetd 1 off '* && $argv == *' xinetd 2 off '* ]]; then return 3; fi
