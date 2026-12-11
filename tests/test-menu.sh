@@ -44,3 +44,8 @@ dialog() {
 dialog_rows Packages multi '' 'telnetd|1' 'xinetd|2'
 [[ $PICKED == telnetd ]]
 unset -f dialog
+
+for row in "${PLATFORM_ROWS[@]}"; do
+    (MODE_ARG=0; parse --dry-run --platform "${row%%|*}" && [[ $ACTION == platform ]] && platform_run) >/dev/null
+done
+if (MODE_ARG=0; parse --apply --platform typo) >/dev/null 2>&1; then exit 1; fi

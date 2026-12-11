@@ -12,6 +12,7 @@ AUDIT_FILE=/etc/audit/rules.d/50-cis-hardening.rules
 F2B_FILE=/etc/fail2ban/jail.d/90-cis-hardening.local
 PW_FILE=/etc/security/pwquality.conf.d/90-cis-hardening.conf
 APT_FILE=/etc/apt/apt.conf.d/99cis-periodic
+PLATFORM=''
 CLEANUP_SELECTION=''
 MODE=audit ROLE=server CONTROLS=sysctl,permissions ACCESS='' ADMIN='' SOURCE='' ACTION='' RUN_ID=''
 ANIMATION=1 INTERACTIVE=0 AUDIT_LOGS='' RUN='' SPINNER='' TMPFILE='' FINDINGS=0 FAILURES=0
@@ -31,6 +32,7 @@ Aureum CIS Hardening 2.0 | Debian 12/13 and Ubuntu 22.04/24.04/26.04 LTS
   cis_hardening.sh --dry-run|--apply --password-expiry-days 90 --users alice,bob
   cis_hardening.sh --interactive [--no-animation]
   cis_hardening.sh --dry-run|--apply --remove-legacy|--remove-unused auto|manual
+  cis_hardening.sh --apply|--dry-run --platform TASK
   cis_hardening.sh --help | --version
 
 Run without arguments in a terminal to open the menu. Piped or redirected runs default to audit.
@@ -113,7 +115,7 @@ parse() {
             --audit|--dry-run|--apply)
                 ((MODE_ARG == 0)) || { die_usage 'Select one mode'; return 2; }
                 MODE_ARG=1; MODE=${1#--} ;;
-            --role|--controls|--audit-logs|--access|--admin|--source|--password-expiry-days|--users|--restore|--confirm-access|--remove-legacy|--remove-unused)
+            --role|--controls|--audit-logs|--access|--admin|--source|--password-expiry-days|--users|--platform|--restore|--confirm-access|--remove-legacy|--remove-unused)
                 [[ $# -ge 2 && -n $2 && $2 != --* ]] || { die_usage "Missing value for $1"; return 2; }
                 case $1 in
                     --role) ROLE_ARG=1; ROLE=$2 ;;
@@ -123,6 +125,8 @@ parse() {
                     --admin) ADMIN=$2 ;;
                     --source) SOURCE=$2 ;;
                     --password-expiry-days) set_action aging || return 2; EXPIRY_DAYS=$2 ;;
+                    --platform) set_action platform || return 2; PLATFORM=$2
+                        platform_description >/dev/null || { die_usage 'Unknown platform task'; return 2; } ;;
                     --remove-legacy|--remove-unused)
                         set_action "${1#--}" || return 2
                         case $2 in auto|manual) CLEANUP_SELECTION=$2 ;; *) die_usage 'Choose auto or manual'; return 2 ;; esac ;;
@@ -239,6 +243,10 @@ allowed_path() {
         /etc/passwd|/etc/passwd-|/etc/group|/etc/group-|/etc/shadow|/etc/shadow-|/etc/gshadow|/etc/gshadow-|\
         /etc/sudoers|/etc/sudoers.d|/etc/ssh/sshd_config|/etc/ufw/user.rules|/etc/ufw/user6.rules|\
         /etc/systemd/system/cis-clam-scan.service|/etc/systemd/system/cis-clam-scan.timer|\
+        /etc/sysctl.d/91-cis-ipv6.conf|/etc/modprobe.d/91-cis-modules.conf|/etc/modprobe.d/91-cis-usb-storage.conf|\
+        /etc/ufw/ufw.conf|/etc/default/ufw|/etc/chkrootkit/chkrootkit.conf|/etc/ssh/sshd_config.d/00-cis-no-root.conf|\
+        /etc/pam.d/su|/etc/pam.d/login|/etc/pam.d/sshd|/etc/issue|/etc/issue.net|/etc/default/grub.d/91-cis-audit.cfg|\
+        /boot/grub/grub.cfg|/etc/systemd/journald.conf.d/91-cis.conf|/etc/security/limits.d/91-cis-core.conf|\
         /var/lib/aide/aide.db|/var/lib/aide/aide.db.new) return 0 ;;
         *) return 1 ;;
     esac
@@ -667,11 +675,10 @@ verify_key() {
         ssh-keygen -l -f "$keys" >/dev/null 2>&1
 }
 mfa_ready() {
-    local user line users home token owner mode stack
-    # A dedicated, already-enrolled OTP PAM flow is required. Never uncomment,
-    # append to, or replace the distribution's common-auth/password controls.
-    canonical_pam /etc/pam.d/sshd || return 1
-    line=$(awk '$1=="auth" || $1=="-auth" || ($1=="@include" && $2 !~ /^common-(account|password|session)$/) {sub(/[[:space:]]*#.*/,""); print $0}' /etc/pam.d/sshd) || return 1
+    local user line users home token owner mode stack pam_file=${1:-/etc/pam.d/sshd}
+    # Validate the active or proposed SSH-only stack and every enrolled account.
+    canonical_pam "$pam_file" || return 1
+    line=$(awk '$1=="auth" || $1=="-auth" || ($1=="@include" && $2 !~ /^common-(account|password|session)$/) {sub(/[[:space:]]*#.*/,""); print $0}' "$pam_file") || return 1
     [[ $line =~ ^[[:space:]]*auth[[:space:]]+(required|requisite)[[:space:]]+pam_google_authenticator\.so[[:space:]]*$ ]] || return 1
     for stack in common-account common-password common-session; do
         [[ -r /etc/pam.d/$stack ]] && canonical_pam "/etc/pam.d/$stack" || return 1
@@ -752,7 +759,7 @@ verify_ssh_policy() {
     fi
 }
 access_transaction() {
-    local ports port content auth config old_sessions fw_status
+    local ports port content auth config old_sessions fw_status pam_candidate='' reply
     admin_session || { fail 'Use sudo from a real SSH session of the named member of sudo'; return 1; }
     if ! systemctl is-active --quiet ssh.service || ! sshd -t || ! ports=$(live_ports); then
         fail 'Cannot verify running SSH service and listeners'; return 1
@@ -765,19 +772,26 @@ access_transaction() {
     else
         verify_key "$ADMIN" || { fail 'Cannot verify standard administrator authorized_keys'; return 1; }
         [[ -d /etc/ssh/sshd_config.d ]] || return 1
-        if [[ $ACCESS == mfa ]]; then mfa_ready || { fail 'MFA requires a vetted OTP-only PAM auth stack and enrollment for every explicit AllowUsers account'; return 1; }; fi
+        if [[ $ACCESS == mfa ]] && ! mfa_ready; then
+            # Offer conversion only for a single standard common-auth include.
+            [[ -t 0 && -t 1 ]] && canonical_pam /etc/pam.d/sshd &&
+                [[ $(grep -Ec '^[[:space:]]*@include[[:space:]]+common-auth[[:space:]]*
     fi
     new_run && printf '%s\n' "$ADMIN" > "$RUN/admin" && printf '%s\n' "$ACCESS" > "$RUN/access" || return 1
     if [[ $ACCESS == firewall ]]; then
         snapshot file /etc/ufw/user.rules && snapshot file /etc/ufw/user6.rules && record reload ufw - || return 1
     else
         snapshot file "$SSH_FILE" && record reload ssh - || return 1
+        if [[ -n $pam_candidate ]]; then snapshot file /etc/pam.d/sshd || return 1; fi
     fi
     arm_watchdog || { fail "Could not arm rollback. Inspect $RUN"; return 1; }
     if [[ $ACCESS == firewall ]]; then
         for port in $ports; do ufw allow proto tcp from "$SOURCE" to any port "$port" || return 1; done
         ufw status numbered || return 1
     else
+        if [[ -n $pam_candidate ]]; then
+            write_config /etc/pam.d/sshd 644 "$pam_candidate" && mfa_ready || return 1
+        fi
         auth=publickey
         content='PermitRootLogin no
 PermitEmptyPasswords no
@@ -883,7 +897,7 @@ restore_run() {
     order=$(tac "$RUN/runtime") || return 1
     while IFS=$'\t' read -r kind key value; do
         [[ $kind == timer ]] || continue
-        case $key in cis-clam-scan.timer|apt-daily.timer|apt-daily-upgrade.timer|dailyaidecheck.timer) ;; *) return 1 ;; esac
+        case $key in cis-clam-scan.timer|apt-daily.timer|apt-daily-upgrade.timer|dailyaidecheck.timer|chrony.service|chkrootkit.timer) ;; *) return 1 ;; esac
         IFS=: read -r enabled active <<< "$value"
         case $active in inactive) systemctl stop "$key" || return 1 ;; active) systemctl start "$key" || return 1 ;; *) return 1 ;; esac
         case $enabled in disabled) systemctl disable "$key" || return 1 ;; enabled) systemctl enable "$key" || return 1 ;; *) return 1 ;; esac
@@ -895,9 +909,11 @@ restore_run() {
             watch)
                 allowed_path "$key" && [[ $value == cis_identity ]] && loaded=$(auditctl -l) || return 1
                 if grep -Fxq -- "-w $key -p wa -k cis_identity" <<< "$loaded"; then auditctl -W "$key" -p wa -k cis_identity || return 1; fi ;;
-            reload) case $key in ssh) sshd -t && systemctl reload ssh.service || return 1 ;;
+            reload) case $key in journald) systemctl restart systemd-journald || return 1 ;; ssh) sshd -t && systemctl reload ssh.service || return 1 ;;
                 ufw) ufw reload || return 1 ;; fail2ban) fail2ban-client -t && fail2ban-client reload || return 1 ;;
                 auditd) auditctl --signal reload || return 1 ;; *) return 1 ;; esac ;;
+            rebuild) [[ $key == initramfs ]] && update-initramfs -u || return 1 ;;
+            firewall) case $value in active) ufw --force enable && ufw reload || return 1 ;; inactive) ufw --force disable || return 1 ;; *) return 1 ;; esac ;;
             aging) restore_age "$key" "$value" || return 1 ;;
             baseline) say "Preserved integrity database $key; manage it separately from host configuration" ;;
             ''|timer) ;;
@@ -1208,6 +1224,177 @@ host_audit() {
     say 'TOOLS   Legacy chkrootkit automation retired. Review site detection coverage and last successful alert delivery.'
 }
 # Inventory has three columns: installed binary package, installed version, base name.
+# Individual v1 tasks. A choice displays its scope before any change.
+PLATFORM_ROWS=(
+    'ipv6|Disable IPv6 at the next boot'
+    'modules|Choose kernel modules to block at next boot'
+    'usb-storage|Block USB mass storage at next boot'
+    'ufw|Install and enable UFW; retain existing rules'
+    'apparmor|Install AppArmor and enforce selected profiles'
+    'chrony|Install and enable Chrony time synchronization'
+    'chkrootkit|Install and schedule a daily rootkit check'
+    'root-login|Lock the root password and deny root SSH login'
+    'restrict-su|Restrict su to wheel or sudo members'
+    'grub|Protect grub.cfg and enable boot-time auditing'
+    'enroll-otp|Enroll the invoking sudo user with Google Authenticator'
+    'misc|Configure login banners, MOTD, journal and core limits'
+    'lynis|Install Lynis and run a local system audit'
+)
+
+platform_description() {
+    local row
+    for row in "${PLATFORM_ROWS[@]}"; do
+        if [[ ${row%%|*} == "$PLATFORM" ]]; then printf '%s\n' "${row#*|}"; return 0; fi
+    done
+    return 1
+}
+
+platform_install() {
+    local pkg status
+    local -a needed=()
+    for pkg in "$@"; do
+        status=$(dpkg-query -W -f='${db:Status-Status}' "$pkg" 2>/dev/null) || status=
+        [[ $status == installed ]] || needed+=("$pkg")
+    done
+    (( ${#needed[@]} )) || return 0
+    apt-get -s install --no-install-recommends -- "${needed[@]}" || return 1
+    printf 'Type INSTALL to accept this package plan: '
+    local reply
+    read -r reply && [[ $reply == INSTALL ]] || return 1
+    apt-get -o APT::Get::Assume-Yes=false install --no-install-recommends -- "${needed[@]}"
+}
+
+platform_modules() {
+    local module content='' selected
+    local -a rows=() modules
+    if [[ $PLATFORM == usb-storage ]]; then modules=(usb_storage)
+    else
+        for module in cramfs dccp firewire_core firewire_ohci floppy freevxfs hfs hfsplus i2c_piix4 jffs2 joydev pcspkr psmouse rds sctp squashfs tipc udf vfat; do
+            if [[ -d /sys/module/$module ]]; then rows+=("$module|Currently loaded")
+            else rows+=("$module|Not currently loaded"); fi
+        done
+        pick_rows 'Block modules at next boot' multi '' "${rows[@]}" || return $?
+        IFS=, read -ra modules <<< "$PICKED"
+    fi
+    for module in "${modules[@]}"; do
+        content+="blacklist $module"$'\n'"install $module /bin/false"$'\n'
+    done
+    selected=/etc/modprobe.d/91-cis-"$PLATFORM".conf
+    have update-initramfs && record rebuild initramfs - &&
+        write_config "$selected" 644 "$content" && update-initramfs -u
+}
+
+platform_ufw() {
+    local ports entry status
+    # An inactive firewall can cut off an SSH session before new rules are verified.
+    if [[ $(tty) != /dev/tty[0-9]* && $(tty) != /dev/ttyS* && $(tty) != /dev/hvc* ]]; then
+        fail 'Enable the firewall from the local or VM console. For remote SSH allowances use Configure access.'; return 1
+    fi
+    platform_install ufw || return 1
+    status=$(ufw status) || return 1
+    ports=$(live_ports) || ports=''
+    printf 'Detected SSH ports: %s\nAdditional allowed ports (e.g. 22/tcp 443/tcp, or blank): ' "${ports:-none verified}"
+    local extras; read -r extras || return 1
+    local -a rules; read -ra rules <<< "$extras"
+    for entry in "${rules[@]}"; do
+        [[ $entry =~ ^([1-9][0-9]{0,4})/(tcp|udp)$ && ${BASH_REMATCH[1]} -le 65535 ]] || return 1
+    done
+    for entry in /etc/ufw/user.rules /etc/ufw/user6.rules /etc/default/ufw /etc/ufw/ufw.conf; do snapshot file "$entry" || return 1; done
+    if grep -Fxq 'Status: inactive' <<< "$status"; then record firewall previous inactive || return 1
+    elif grep -Fxq 'Status: active' <<< "$status"; then record firewall previous active || return 1
+    else return 1; fi
+    while read -r entry; do [[ -z $entry ]] || ufw allow "$entry/tcp" || return 1; done <<< "$ports"
+    for entry in "${rules[@]}"; do ufw allow "$entry" || return 1; done
+    ufw default deny incoming && ufw default allow outgoing && ufw logging on && ufw --force enable && ufw status verbose
+}
+
+platform_run() {
+    local content path reply admin=${SUDO_USER:-} status profile desc home mode
+    local -a rows profiles
+    desc=$(platform_description) || return 2
+    say "PLAN    $desc"
+    [[ $MODE == apply ]] || return 0
+    [[ -t 0 && -t 1 ]] || { fail 'Platform changes require an interactive terminal'; return 1; }
+    printf 'Type APPLY to continue: '
+    if ! read -r reply || [[ $reply != APPLY ]]; then say Cancelled; return 0; fi
+    new_run || return 1
+    case $PLATFORM in
+        ipv6)
+            write_config /etc/sysctl.d/91-cis-ipv6.conf 644 $'net.ipv6.conf.all.disable_ipv6 = 1\nnet.ipv6.conf.default.disable_ipv6 = 1\nnet.ipv6.conf.lo.disable_ipv6 = 1' ;;
+        modules|usb-storage) platform_modules ;;
+        ufw) platform_ufw ;;
+        chrony) platform_install chrony && track_timer chrony.service && chronyc tracking ;;
+        apparmor)
+            platform_install apparmor apparmor-utils && systemctl enable --now apparmor.service || return 1
+            rows=()
+            for path in /etc/apparmor.d/*; do
+                [[ -f $path && ! -L $path ]] || continue
+                profile=${path##*/}
+                [[ $profile =~ ^[[:alnum:]_.-]+$ && $profile != *.dpkg-* && $profile != *.bak ]] || continue
+                apparmor_parser -N "$path" 2>/dev/null | grep . >/dev/null && rows+=("$profile|Enforce packaged profile")
+            done
+            (( ${#rows[@]} )) || { finding 'No loadable AppArmor profiles found'; return 0; }
+            pick_rows 'AppArmor profiles to enforce' multi '' "${rows[@]}" || return $?
+            IFS=, read -ra profiles <<< "$PICKED"
+            for profile in "${profiles[@]}"; do aa-enforce "/etc/apparmor.d/$profile" || return 1; done
+            aa-status ;;
+        chkrootkit)
+            platform_install chkrootkit || return 1
+            if [[ -f /etc/chkrootkit/chkrootkit.conf && -x /etc/cron.daily/chkrootkit ]]; then
+                path=/etc/chkrootkit/chkrootkit.conf
+                content=$(sed '/^[[:space:]]*RUN_DAILY=/d' "$path") || return 1
+                write_config "$path" 640 "$content"$'\nRUN_DAILY="true"' || return 1
+                finding 'Verify cron is active and chkrootkit alerts reach the administrator'
+            elif systemctl cat chkrootkit.timer >/dev/null 2>&1; then track_timer chkrootkit.timer
+            else fail 'No packaged chkrootkit timer or daily cron entry was found'; return 1; fi ;;
+        root-login)
+            [[ -n $admin && $admin != root ]] && id -Gn "$admin" | tr ' ' '\n' | grep -Fxq sudo &&
+                visudo -c >/dev/null && sudo -l -U "$admin" >/dev/null && sshd -t || return 1
+            path=/etc/ssh/sshd_config.d/00-cis-no-root.conf
+            record reload ssh - && write_config "$path" 600 'PermitRootLogin no' && sshd -t &&
+                sshd -T | grep -Fx 'permitrootlogin no' >/dev/null && systemctl reload ssh.service || return 1
+            status=$(passwd -S root) || return 1
+            case $status in 'root L '*) ;; 'root P '*) passwd -l root ;; *) fail 'Review local root account status'; return 1 ;; esac ;;
+        restrict-su)
+            [[ -n $admin && $admin != root ]] && id -Gn "$admin" | tr ' ' '\n' | grep -Fxq sudo || return 1
+            pick_rows 'Group permitted to use su' single '' 'wheel|Create if absent and add the invoking administrator' 'sudo|Use existing sudo members' || return $?
+            local group=sudo
+            if [[ $PICKED == 1 ]]; then
+                group=wheel
+                getent group wheel >/dev/null || groupadd --system wheel || return 1
+                usermod -aG wheel "$admin" || return 1
+            fi
+            path=/etc/pam.d/su
+            [[ -f $path ]] && find /lib /usr/lib -name pam_wheel.so -print 2>/dev/null | grep . >/dev/null || return 1
+            content=$(awk '!/^auth required pam_wheel\.so use_uid group=(sudo|wheel)$/' "$path") || return 1
+            write_config "$path" 644 "auth required pam_wheel.so use_uid group=$group"$'\n'"$content" ;;
+        grub)
+            [[ -f /boot/grub/grub.cfg ]] && have update-grub || return 1
+            snapshot file /boot/grub/grub.cfg &&
+                write_config /etc/default/grub.d/91-cis-audit.cfg 644 'GRUB_CMDLINE_LINUX="$GRUB_CMDLINE_LINUX audit=1"' &&
+                update-grub && chown root:root /boot/grub/grub.cfg && chmod 600 /boot/grub/grub.cfg ;;
+        enroll-otp)
+            [[ -n $admin && $admin != root ]] || { fail 'Run with sudo from the account to enroll'; return 1; }
+            home=$(getent passwd "$admin" | cut -d: -f6) || return 1
+            [[ $home == /* && ! -e $home/.google_authenticator && ! -L $home/.google_authenticator ]] ||
+                { fail 'Existing or unknown enrollment; inspect it before rotating credentials'; return 1; }
+            platform_install libpam-google-authenticator && sudo -H -u "$admin" -- google-authenticator ;;
+        misc)
+            for path in /etc/issue /etc/issue.net; do write_config "$path" 644 'Authorized access only.' || return 1; done
+            for path in /etc/pam.d/login /etc/pam.d/sshd; do
+                [[ -f $path ]] || continue
+                content=$(sed -E '/^[[:space:]]*session[[:space:]].*pam_motd\.so/s/^/# /' "$path") || return 1
+                mode=$(stat -c %a "$path") || return 1
+                write_config "$path" "$mode" "$content" || return 1
+            done
+            if [[ ! -d /etc/systemd/journald.conf.d ]]; then mkdir -m 755 /etc/systemd/journald.conf.d || return 1; fi
+            record reload journald - && write_config /etc/systemd/journald.conf.d/91-cis.conf 644 $'[Journal]\nStorage=persistent' &&
+                write_config /etc/security/limits.d/91-cis-core.conf 644 $'* soft core 0\n* hard core 0' &&
+                systemctl restart systemd-journald && journalctl --flush ;;
+        lynis) platform_install lynis && lynis audit system ;;
+    esac
+}
+
 cleanup_inventory() {
     dpkg-query -W -f='${db:Status-Status}\t${binary:Package}\t${Version}\t${Package}\n' |
         awk -F '\t' '$1=="installed" {print $2 "\t" $3 "\t" $4}'
@@ -1447,6 +1634,7 @@ MENU_ROWS=(
     'Help|Commands and exit codes'
     'Remove legacy packages|Installed legacy software'
     'Remove unused dependencies|APT autoremove candidates'
+    'Additional v1 controls|Network, devices, boot, services and accounts'
     'Exit|Close menu'
 )
 
@@ -1470,7 +1658,7 @@ interactive_menu() {
             render_menu
             read -r -p 'Choice: ' choice || return 2
         fi
-        if [[ $choice =~ ^([1-9]|1[0-3])$ ]]; then
+        if [[ $choice =~ ^([1-9]|1[0-4])$ ]]; then
             local row=${MENU_ROWS[choice-1]}
             printf '\n  %-29s | %s\n\n' "${row%%|*}" "${row#*|}"
         fi
@@ -1553,6 +1741,10 @@ interactive_menu() {
                     MENU_ARGS=(--confirm-access "$run_id")
                 fi
                 return 0 ;;
+            14)
+                pick_rows 'Additional hardening controls' single '' "${PLATFORM_ROWS[@]}" || { [[ $? == 10 ]] && continue; return 2; }
+                local task=${PLATFORM_ROWS[PICKED-1]%%|*}
+                MENU_ARGS=(--apply --platform "$task"); return 0 ;;
             11) usage ;;
             12|13)
                 local category=remove-legacy
@@ -1613,6 +1805,7 @@ $legacy"
     if [[ $MODE == audit || $MODE == dry-run ]] && [[ $ACTION != restore && $ACTION != confirm-access ]]; then
         if [[ $MODE == dry-run ]]; then say "PLAN    role=$ROLE controls=$CONTROLS operation=${ACTION:-baseline} access=${ACCESS:-none}; no changes"; fi
         if [[ $ACTION == remove-legacy || $ACTION == remove-unused ]]; then cleanup_packages || return $?
+        elif [[ $ACTION == platform ]]; then platform_run || return $?
         elif [[ $ACTION == aging ]]; then age_accounts || return 1
         else run_controls && host_audit || return 1; fi
     else
@@ -1632,6 +1825,1103 @@ $legacy"
             aging) if ! age_accounts; then
                     if [[ -n $RUN ]]; then restore_run || fail "Automatic restore incomplete: $RUN_ID"; fi
                     fail 'Password aging operation failed'; return 1
+                fi
+                [[ -z $RUN ]] || rm -f -- "$RUN/in-progress" || return 1 ;;
+            platform)
+                local task_rc=0
+                platform_run || task_rc=$?
+                if (( task_rc != 0 )); then
+                    if [[ -n $RUN ]]; then restore_run || { fail "Restore incomplete: $RUN_ID"; return 1; }; fi
+                    if (( task_rc == 10 )); then say Cancelled; return 0; fi
+                    fail "Platform task stopped: $PLATFORM"; return 1
+                fi
+                [[ -z $RUN ]] || rm -f -- "$RUN/in-progress" || return 1 ;;
+            remove-legacy|remove-unused) cleanup_packages || return $? ;;
+            install-tools|upgrade) packages || { fail 'Package operation failed'; return 1; } ;;
+            init-aide) init_aide || { fail 'AIDE initialization failed'; return 1; }
+                [[ -z $RUN ]] || rm -f -- "$RUN/in-progress" || return 1 ;;
+            '') new_run || return 1
+                if ! run_controls; then
+                    restore_run || fail "Automatic restore incomplete: $RUN_ID"
+                    return 1
+                fi
+                rm -f -- "$RUN/in-progress" || return 1 ;;
+        esac
+    fi
+    if terminal_style; then
+        printf '\n%s  RUN SUMMARY%s\n  %-12s | %-8s | %s\n  %-12s | %-8s | %s\n' "$UI_CYAN" "$UI_RESET" MODE REVIEWS ERRORS "$MODE" "$FINDINGS" "$FAILURES"
+    else say "RESULT  failures=$FAILURES review=$FINDINGS"; fi
+    (( FAILURES == 0 )) || return 1
+    (( FINDINGS == 0 )) || return 3
+    return 0
+}
+
+if [[ ${BASH_SOURCE[0]} == "$0" ]]; then main "$@"; exit $?; fi
+ /etc/pam.d/sshd) == 1 ]] ||
+                { fail 'Review the SSH PAM stack and OTP enrollment before enabling MFA'; return 1; }
+            pam_candidate=$(sed -E 's/^[[:space:]]*@include[[:space:]]+common-auth[[:space:]]*$/auth required pam_google_authenticator.so/' /etc/pam.d/sshd) || return 1
+            TMPFILE=$(mktemp "$STATE/.pam-preview.XXXXXXXX") || return 1
+            printf '%s\n' "$pam_candidate" > "$TMPFILE" && mfa_ready "$TMPFILE" || {
+                fail 'Every explicit AllowUsers account needs verified key and OTP enrollment, and a supported PAM stack'; return 1; }
+            rm -- "$TMPFILE" || return 1
+            TMPFILE=''
+            printf 'Replace the SSH password PAM include with required OTP under watchdog protection? Type MFA: '
+            read -r reply && [[ $reply == MFA ]] || return 1
+        fi
+    fi
+    new_run && printf '%s\n' "$ADMIN" > "$RUN/admin" && printf '%s\n' "$ACCESS" > "$RUN/access" || return 1
+    if [[ $ACCESS == firewall ]]; then
+        snapshot file /etc/ufw/user.rules && snapshot file /etc/ufw/user6.rules && record reload ufw - || return 1
+    else
+        snapshot file "$SSH_FILE" && record reload ssh - || return 1
+    fi
+    arm_watchdog || { fail "Could not arm rollback. Inspect $RUN"; return 1; }
+    if [[ $ACCESS == firewall ]]; then
+        for port in $ports; do ufw allow proto tcp from "$SOURCE" to any port "$port" || return 1; done
+        ufw status numbered || return 1
+    else
+        auth=publickey
+        content='PermitRootLogin no
+PermitEmptyPasswords no
+PasswordAuthentication no
+PubkeyAuthentication yes
+LoginGraceTime 60
+MaxAuthTries 4'
+        if [[ $ACCESS == mfa ]]; then
+            auth=publickey,keyboard-interactive:pam
+            content+=$'\nUsePAM yes\nKbdInteractiveAuthentication yes'
+        fi
+        write_config "$SSH_FILE" 600 "$content
+AuthenticationMethods $auth" && sshd -t && config=$(sshd -T -C "$ADMIN_CONTEXT") || return 1
+        verify_ssh_policy "$config" "$auth" || return 1
+        systemctl reload ssh.service && systemctl is-active --quiet ssh.service || return 1
+    fi
+    old_sessions=$(ss -Hntp state established) || return 1
+    awk '{print $3, $4}' <<< "$old_sessions" > "$RUN/existing-sessions" || return 1
+    printf '%s\n' "$SOURCE" > "$RUN/source" && touch "$RUN/ready" || return 1
+    finding "Open a new SSH TCP connection as $ADMIN, then sudo $0 --confirm-access $RUN_ID within five minutes"
+}
+open_run() {
+    RUN=$STATE/$RUN_ID
+    trusted_dir "$RUN" && [[ $(stat -c %a "$RUN") == 700 && -f $RUN/manifest && ! -L $RUN/manifest && -f $RUN/runtime && ! -L $RUN/runtime ]]
+}
+confirm_access() {
+    if ! open_run || [[ ! -f $RUN/pending || ! -f $RUN/ready ]] || ! read -r ADMIN < "$RUN/admin" || ! admin_session; then
+        fail 'Confirmation requires the staged administrator and a real SSH connection'; return 1
+    fi
+    local result=0 auth config
+    [[ -s $RUN/existing-sessions && -r $RUN/existing-sessions ]] && read -r ACCESS < "$RUN/access" || return 1
+    grep -Fxq "$SESSION" "$RUN/existing-sessions" || result=$?
+    case $result in 0) fail 'Open a new TCP connection, disabling SSH multiplexing'; return 1 ;; 1) ;; *) return 1 ;; esac
+    if [[ $ACCESS == firewall ]]; then
+        local peer port rule_dump
+        peer=$(awk '{print $2}' <<< "$SESSION"); peer=${peer%:*}; peer=${peer#[}; peer=${peer%]}
+        read -r SOURCE < "$RUN/source" || return 1
+        python3 -I -c 'import ipaddress,sys; a=ipaddress.ip_address(sys.argv[1]); a=getattr(a,"ipv4_mapped",None) or a; sys.exit(a not in ipaddress.ip_network(sys.argv[2]))' "$peer" "$SOURCE" ||
+            { fail 'Confirm from inside the allowed management network'; return 1; }
+        port=${SESSION%% *}; port=${port##*:}
+        rule_dump=$(ufw show added) || return 1
+        # UFW may canonicalize /32 and /128 networks to an individual address.
+        python3 -I -c '
+import ipaddress, shlex, sys
+source, port = ipaddress.ip_network(sys.argv[1]), sys.argv[2]
+for line in sys.stdin:
+    fields = shlex.split(line)
+    if fields[:2] != ["ufw", "allow"] or len(fields) != 10:
+        continue
+    pairs = dict(zip(fields[2::2], fields[3::2]))
+    try:
+        match = ipaddress.ip_network(pairs.get("from", "")) == source
+    except ValueError:
+        continue
+    if match and pairs.get("to") == "any" and pairs.get("proto") == "tcp" and pairs.get("port") == port:
+        sys.exit(0)
+sys.exit(1)' "$SOURCE" "$port" <<< "$rule_dump" ||
+            { fail 'Cannot verify the new source-specific UFW rule'; return 1; }
+    elif [[ $ACCESS == ssh || $ACCESS == mfa ]]; then
+        auth=publickey
+        if [[ $ACCESS == mfa ]]; then auth=publickey,keyboard-interactive:pam; fi
+        config=$(sshd -T -C "$ADMIN_CONTEXT") && verify_ssh_policy "$config" "$auth" || return 1
+    else fail 'Unknown recorded access operation'; return 1; fi
+    disarm_watchdog && touch "$RUN/confirmed" && rm -f -- "$RUN/in-progress" && say "Confirmed administrator access for $RUN_ID"
+}
+restore_files() {
+    local kind path meta uid gid mode copy dir
+    while IFS=$'\t' read -r kind path meta; do
+        [[ -n $kind ]] || continue
+        allowed_path "$path" && trusted_dir "$(dirname "$path")" && [[ ! -L $path ]] || return 1
+        case $kind in
+            absent) [[ ! -d $path ]] && rm -f -- "$path" || return 1 ;;
+            meta) if [[ $path == /etc/sudoers.d ]]; then [[ -d $path ]] || return 1
+                else [[ -f $path && $(stat -c %h "$path") == 1 ]] || return 1; fi
+                IFS=: read -r uid gid mode <<< "$meta"
+                [[ $uid =~ ^[0-9]+$ && $gid =~ ^[0-9]+$ && $mode =~ ^[0-7]{1,4}$ ]] &&
+                    chown "$uid:$gid" "$path" && chmod "$mode" "$path" || return 1 ;;
+            file) copy=$RUN/files/${path//\//_}
+                [[ -f $copy && ! -L $copy ]] || return 1
+                dir=$(dirname -- "$path") && TMPFILE=$(mktemp "$dir/.cis-restore.XXXXXXXX") &&
+                    cp --preserve=all -- "$copy" "$TMPFILE" && mv -fT -- "$TMPFILE" "$path" || return 1
+                TMPFILE= ;;
+            *) return 1 ;;
+        esac
+    done < "$RUN/manifest"
+}
+finish_restore() {
+    if [[ -s $STATE/latest && $(<"$STATE/latest") == "$RUN_ID" ]]; then
+        if [[ -s $RUN/previous ]]; then
+            cp -- "$RUN/previous" "$RUN/previous.tmp" && mv -fT "$RUN/previous.tmp" "$STATE/latest" || return 1
+        else rm -f -- "$STATE/latest" || return 1; fi
+    fi
+    rm -f -- "$RUN/in-progress"
+}
+restore_run() {
+    local kind key value enabled active loaded order
+    open_run || { fail 'Unknown or unsafe recovery run'; return 1; }
+    [[ ! -e $RUN/restored ]] || { finish_restore && say "Already restored $RUN_ID"; return $?; }
+    if [[ -s $STATE/latest && $(<"$STATE/latest") != "$RUN_ID" ]]; then
+        fail "Restore the newest run first: $(<"$STATE/latest")"; return 1
+    fi
+    # Quiesce/disable timers before removing unit files they depend upon.
+    order=$(tac "$RUN/runtime") || return 1
+    while IFS=$'\t' read -r kind key value; do
+        [[ $kind == timer ]] || continue
+        case $key in cis-clam-scan.timer|apt-daily.timer|apt-daily-upgrade.timer|dailyaidecheck.timer|chrony.service|chkrootkit.timer) ;; *) return 1 ;; esac
+        IFS=: read -r enabled active <<< "$value"
+        case $active in inactive) systemctl stop "$key" || return 1 ;; active) systemctl start "$key" || return 1 ;; *) return 1 ;; esac
+        case $enabled in disabled) systemctl disable "$key" || return 1 ;; enabled) systemctl enable "$key" || return 1 ;; *) return 1 ;; esac
+    done <<< "$order"
+    if [[ -s $RUN/manifest ]]; then restore_files && systemctl daemon-reload || return 1; fi
+    while IFS=$'\t' read -r kind key value; do
+        case $kind in
+            sysctl) [[ $key =~ ^(kernel|net|fs)\.[a-z0-9_.]+$ && $value =~ ^-?[0-9]+$ ]] && sysctl -q -w "$key=$value" || return 1 ;;
+            watch)
+                allowed_path "$key" && [[ $value == cis_identity ]] && loaded=$(auditctl -l) || return 1
+                if grep -Fxq -- "-w $key -p wa -k cis_identity" <<< "$loaded"; then auditctl -W "$key" -p wa -k cis_identity || return 1; fi ;;
+            reload) case $key in journald) systemctl restart systemd-journald || return 1 ;; ssh) sshd -t && systemctl reload ssh.service || return 1 ;;
+                ufw) ufw reload || return 1 ;; fail2ban) fail2ban-client -t && fail2ban-client reload || return 1 ;;
+                auditd) auditctl --signal reload || return 1 ;; *) return 1 ;; esac ;;
+            rebuild) [[ $key == initramfs ]] && update-initramfs -u || return 1 ;;
+            firewall) case $value in active) ufw --force enable && ufw reload || return 1 ;; inactive) ufw --force disable || return 1 ;; *) return 1 ;; esac ;;
+            aging) restore_age "$key" "$value" || return 1 ;;
+            baseline) say "Preserved integrity database $key; manage it separately from host configuration" ;;
+            ''|timer) ;;
+            *) return 1 ;;
+        esac
+    done <<< "$order"
+    if [[ -e $RUN/pending ]]; then disarm_watchdog || return 1; fi
+    touch "$RUN/restored" && finish_restore && say "Restored configuration and tracked runtime settings for $RUN_ID"
+}
+
+# Emit only non-secret local aging fields. Never move hashes into shell
+# variables, logs or recovery records. Empty shadow aging fields mean unset.
+aging_metadata() {
+    local user=$1 entry uid home shell limits lo hi nss status
+    [[ -r /etc/passwd && -r /etc/shadow && -r /etc/login.defs ]] || return 1
+    entry=$(awk -F: -v u="$user" '$1==u {n++; print $3, $6, $7} END {exit n!=1}' /etc/passwd) || return 1
+    read -r uid home shell <<< "$entry"
+    limits=$(awk '$1=="UID_MIN" {lo=$2} $1=="UID_MAX" {hi=$2} END {print lo,hi}' /etc/login.defs) || return 1
+    read -r lo hi <<< "$limits"
+    [[ $uid =~ ^[0-9]+$ && $lo =~ ^[0-9]+$ && $hi =~ ^[0-9]+$ ]] || return 1
+    awk -F: -v id="$uid" '$3==id {n++} END {exit n!=1}' /etc/passwd || return 1
+    nss=$(getent passwd "$user" | cut -d: -f3) || return 1
+    [[ $nss == "$uid" && $user != root && $uid -ne 0 ]] || return 1
+    if (( uid < lo || uid > hi )) || [[ $home != /* || $shell == */nologin || $shell == */false ]] ||
+        ! grep -Fxq "$shell" /etc/shells; then
+        printf '%s system -1 -1 -1 -1 -1\n' "$uid"; return 0
+    fi
+    status=$(awk -F: -v u="$user" '
+        $1==u {
+            n++
+            if ($2=="") lock="empty"
+            else if ($2~/^[!*]/) lock="locked"
+            else if ($2~/^\$/) lock="usable"
+            else lock="unknown"
+            printf "%s",lock
+            for(i=3;i<=8;i++) {
+                if(i==6) continue
+                if($i!="" && $i!~/^(-1|0|[1-9][0-9]*)$/) bad=1
+                printf " %s",($i=="" ? "-1" : $i)
+            }
+            print ""
+        }
+        END {exit n!=1 || bad}' /etc/shadow) || return 1
+    printf '%s %s\n' "$uid" "$status"
+}
+
+# A single global effective context is representative only when the active
+# service uses the standard configuration tree and no source-dependent Match.
+plain_ssh_layout() {
+    local file args environment envfiles start_stamp now primary modified
+    systemctl is-active --quiet ssh.service || return 1
+    args=$(systemctl show -p ExecStart --value ssh.service) || return 1
+    # Require the packaged daemon command; unrecognized options may point at
+    # another config. Quotes here denote literal systemd command placeholders.
+    case $args in
+        *"argv[]=/usr/sbin/sshd -D \$SSHD_OPTS ;"*|*'argv[]=/usr/sbin/sshd -D ;'*) ;;
+        *) return 1 ;;
+    esac
+    if [[ -e /etc/default/ssh ]]; then
+        awk '
+            /^[[:space:]]*#/ || /^[[:space:]]*$/ {next}
+            /^[[:space:]]*SSHD_OPTS=/ {
+                sub(/^[[:space:]]*SSHD_OPTS=[[:space:]]*/,""); sub(/[[:space:]]*#.*/,"")
+                gsub(/[[:space:]]/,""); if($0!="" && $0!="\"\"" && $0!="\047\047") bad=1
+                next
+            }
+            {bad=1}
+            END {exit bad}' /etc/default/ssh || return 1
+    fi
+    environment=$(systemctl show -p Environment --value ssh.service) || return 1
+    [[ $environment != *'SSHD_OPTS='* ]] || return 1
+    envfiles=$(systemctl show -p EnvironmentFiles --value ssh.service) || return 1
+    [[ -z $envfiles || $envfiles == '/etc/default/ssh (ignore_errors=yes)' ]] || return 1
+    start_stamp=$(systemctl show -p ActiveEnterTimestamp --value ssh.service) || return 1
+    now=$(date -d "$start_stamp" +%s) || return 1
+    for file in /etc/ssh/sshd_config.d /etc/default/ssh; do
+        [[ -e $file ]] || continue
+        modified=$(stat -Lc %Y "$file") && [[ $modified -lt $now ]] || return 1
+    done
+    for file in /etc/ssh/sshd_config /etc/ssh/sshd_config.d/*.conf; do
+        if [[ ! -e $file ]]; then [[ $file == '/etc/ssh/sshd_config.d/*.conf' ]] && continue; return 1; fi
+        [[ -f $file && -r $file && ! -L $file ]] || return 1
+        modified=$(stat -c %Y "$file") && [[ $modified -lt $now ]] || return 1
+        primary=0
+        if [[ $file == /etc/ssh/sshd_config ]]; then primary=1; fi
+        awk -v primary="$primary" '
+            {sub(/#.*/,""); if(!NF) next}
+            $0!~/^[[:space:]]*[a-zA-Z][a-zA-Z0-9]*[[:space:]]+[^[:space:]]/ {bad=1}
+            {k=tolower($1)}
+            k=="match" || k=="include" && (!primary || NF!=2 || $2!="/etc/ssh/sshd_config.d/*.conf") {bad=1}
+            END {exit bad}' "$file" || return 1
+    done
+}
+
+canonical_pam() {
+    # Case-insensitive PAM directives and continued lines require a full PAM
+    # parser. Leave noncanonical files to an operator rather than inferring MFA.
+    awk '
+        /\\[[:space:]]*$/ || /\r/ {bad=1}
+        /^[[:space:]]*#/ || NF==0 {next}
+        $1!~/^(@include|-?(auth|account|password|session))$/ {bad=1}
+        END {exit bad}' "$1"
+}
+standard_pam_auth() {
+    local file
+    # Accept only the conventional local UNIX authentication path. A custom
+    # provider, conditional substack or credential module needs operator review.
+    awk '
+        $1=="@include" || $1=="-auth" {bad=1}
+        $1=="auth" {
+            if($2=="[success=1" && $3=="default=ignore]" && $4=="pam_unix.so") {unix++; u=NR}
+            else if($2=="requisite" && $3=="pam_deny.so") {deny++; d=NR}
+            else if($2=="required" && $3=="pam_permit.so") {permit++; p=NR}
+            else if($2!="optional" || $3!="pam_cap.so") bad=1
+        }
+        END {exit bad || unix!=1 || deny!=1 || permit!=1 || !(u<d && d<p)}' /etc/pam.d/common-auth || return 1
+    for file in login sshd sudo su common-auth common-account common-session common-password common-session-noninteractive; do
+        [[ -r /etc/pam.d/$file ]] && canonical_pam "/etc/pam.d/$file" || return 1
+        # Non-auth management groups can still deny login or invoke an external
+        # provider. Recognize packaged local modules, and reject unknown paths.
+        awk '
+            /^[[:space:]]*#/ || NF==0 || $1=="@include" {next}
+            {
+                matched=0
+                for(i=2;i<=NF;i++) {
+                    if($i~/^#/) break
+                    if($i~/\.so$/) {
+                        mod=$i
+                        if(mod!~/^pam_(unix|deny|permit|cap|rootok|nologin|faildelay|securetty|env|group|wheel|limits|motd|lastlog|mail|keyinit|umask|systemd|loginuid|selinux|namespace|mkhomedir|warn|pwquality|pwhistory)\.so$/) bad=1
+                        matched++
+                    }
+                }
+                if(matched!=1 || /[[:space:]](include|substack)[[:space:]]/) bad=1
+            }
+            END {exit bad}' "/etc/pam.d/$file" || return 1
+    done
+    for file in login sshd sudo su; do
+        [[ -r /etc/pam.d/$file ]] || return 1
+        awk '
+            $1=="@include" {
+                if($2=="common-auth") n++
+                else if($2!~/^common-(account|password|session|session-noninteractive)$/) bad=1
+            }
+            $1=="-auth" {bad=1}
+            $1=="auth" && $3!~/^pam_(rootok|nologin|faildelay|securetty|env|group|wheel)\.so$/ {bad=1}
+            END {exit bad || n!=1}' "/etc/pam.d/$file" || return 1
+    done
+    for file in common-account common-password common-session common-session-noninteractive; do
+        [[ -r /etc/pam.d/$file ]] || return 1
+        if grep -Eq '^[[:space:]]*(-?auth[[:space:]]|@include[[:space:]])' "/etc/pam.d/$file"; then return 1; fi
+    done
+}
+aging_auth() {
+    local user=$1 cfg methods home ADMIN=$1 ADMIN_CONTEXT
+    if ! plain_ssh_layout || ! sshd -t; then say unknown; return 0; fi
+    ADMIN_CONTEXT="user=$user,host=localhost,addr=127.0.0.1,laddr=127.0.0.1,lport=22"
+    cfg=$(sshd -T -C "$ADMIN_CONTEXT") || { say unknown; return 0; }
+    if grep -Eiq '^(kerberosauthentication|gssapiauthentication|hostbasedauthentication) yes$' <<< "$cfg"; then say unknown; return 0; fi
+    methods=$(awk '$1=="authenticationmethods" {$1=""; sub(/^ /,""); print}' <<< "$cfg") || return 1
+    if [[ $methods == publickey,keyboard-interactive:pam ]] &&
+        grep -Fxq 'usepam yes' <<< "$cfg" && grep -Fxq 'kbdinteractiveauthentication yes' <<< "$cfg" &&
+        mfa_ready; then say mfa; return 0; fi
+    if [[ $methods == publickey ]] || { [[ $methods == any ]] && grep -Fxq 'passwordauthentication no' <<< "$cfg" &&
+        grep -Fxq 'kbdinteractiveauthentication no' <<< "$cfg"; }; then say key-only; return 0; fi
+    home=$(getent passwd "$user" | cut -d: -f6) || { say unknown; return 0; }
+    if [[ $methods != any && $methods != password ]] || ! grep -Fxq 'passwordauthentication yes' <<< "$cfg" ||
+        ! grep -Fxq 'usepam yes' <<< "$cfg" || grep -Eq '^(allowusers|allowgroups|denyusers|denygroups) ' <<< "$cfg" ||
+        [[ ! -d $home || ! -x $home || -e $home/.google_authenticator || -L $home/.google_authenticator ||
+           -e $home/.config/Yubico/u2f_keys || -e /etc/u2f_mappings ]] ||
+        ! standard_pam_auth; then say unknown; return 0; fi
+    say plain
+}
+restore_age() {
+    local user=$1 info=$2 old_uid old_max new_max data uid state current
+    IFS=: read -r old_uid old_max new_max <<< "$info"
+    [[ $user =~ ^[a-z_][a-z0-9_-]*$ && $user != root && $old_uid =~ ^[0-9]+$ &&
+        $old_max =~ ^(-1|[0-9]+)$ && $new_max == 90 ]] || return 1
+    data=$(aging_metadata "$user") || return 1
+    read -r uid state _ _ current _ _ <<< "$data"
+    [[ $uid == "$old_uid" && $state != system ]] || return 1
+    [[ $current != "$old_max" ]] || return 0
+    [[ $current == "$new_max" ]] || { fail "Password age for $user changed independently; review before recovery"; return 1; }
+    chage -M "$old_max" "$user" || return 1
+    data=$(aging_metadata "$user") || return 1
+    read -r uid state _ _ current _ _ <<< "$data"
+    [[ $uid == "$old_uid" && $current == "$old_max" ]]
+}
+age_accounts() {
+    local user data uid state last min max inactive expires classification today age check check_uid check_last check_max
+    local -a targets
+    local -A seen=()
+    today=$(( $(date -u +%s) / 86400 ))
+    IFS=, read -ra targets <<< "$USERS"
+    say 'SCOPE   Named accounts attest that upstream MFA and other uninspected sign-in paths have been ruled out.'
+    for user in "${targets[@]}"; do
+        [[ ! -v "seen[$user]" ]] || continue
+        seen[$user]=1
+        data=$(aging_metadata "$user") || { finding "$user: cannot verify an eligible local account and read its aging fields"; continue; }
+        read -r uid state last min max inactive expires <<< "$data"
+        case $state in
+            locked|system) say "SKIP    $user: $state account"; continue ;;
+            usable) ;;
+            *) finding "$user: password status is $state"; continue ;;
+        esac
+        if (( expires >= 0 && expires <= today )); then say "SKIP    $user: account already expired"; continue; fi
+        classification=$(aging_auth "$user") || return 1
+        case $classification in
+            mfa) say "EXEMPT  $user: required SSH MFA verified; max age stays $max"; continue ;;
+            key-only) say "SKIP    $user: SSH key-only; max age stays $max"; continue ;;
+            plain) ;;
+            *) finding "$user: MFA unknown, custom or conditional; max age stays $max"; continue ;;
+        esac
+        if (( max >= 0 && max <= 90 )); then say "KEEP    $user: existing max $max days"; continue; fi
+        if (( last <= 0 || min > 90 || last > today )); then finding "$user: inconsistent or unset change date/minimum; max age stays $max"; continue; fi
+        age=$((today-last))
+        say "PLAN    $user: password max $max -> 90 days; last changed $age days ago"
+        if (( age >= 90 )); then say "NOTICE  $user: password may be immediately due for change"; fi
+        if (( inactive >= 0 && age >= 90 + inactive )); then
+            finding "$user: inactivity limit would immediately block access; arrange a password change first"; continue
+        fi
+        if [[ $MODE == apply ]]; then
+            check=$(aging_metadata "$user") || { finding "$user: account changed during inspection; retry dry-run"; continue; }
+            if [[ $check != "$data" ]]; then finding "$user: account or aging fields changed during inspection; retry dry-run"; continue; fi
+            if [[ -z $RUN ]]; then new_run || return 1; fi
+            record aging "$user" "$uid:$max:90" && chage -M 90 "$user" || return 1
+            check=$(aging_metadata "$user") || return 1
+            read -r check_uid _ check_last _ check_max _ _ <<< "$check"
+            [[ $check_uid == "$uid" && $check_last == "$last" && $check_max == 90 ]] || return 1
+            say "APPLIED $user: max age verified at 90 days"
+        fi
+    done
+}
+
+legacy_paths() {
+    local p
+    for p in /etc/sysctl.d/10_cis_hardening_sysctl.conf /etc/ssh/sshd_config.d/10_cis_hardening_sshd.conf \
+        /etc/modprobe.d/cis_hardening.conf /etc/modules-load.d/cis_netfilter.conf /etc/systemd/system/lock-modules.service; do
+        [[ ! -e $p && ! -L $p ]] || printf '%s\n' "$p"
+    done
+    for p in /etc/sysctl.conf /etc/ssh/sshd_config /etc/pam.d/sshd /etc/pam.d/common-password \
+        /etc/default/grub /etc/fstab /etc/security/pwquality.conf /etc/fail2ban/jail.local; do
+        [[ -r $p ]] || continue
+        if grep -Eq '^# Aureum CIS Hardening - Start|^[[:space:]]*auth.*pam_google_authenticator\.so.*nullok' "$p"; then printf '%s\n' "$p"; fi
+    done
+}
+host_audit() {
+    local users shadow groups holds origins config p actual armor ntp output resolved
+    if terminal_style; then printf '\n%s  HOST AUDIT%s\n  %-9s | %s\n' "$UI_CYAN" "$UI_RESET" STATUS DETAIL; fi
+    if users=$(awk -F: '$3==0 {print $1}' /etc/passwd); then
+        [[ $users == root ]] || finding "Review UID-zero accounts: $users"
+    else finding 'Cannot inspect local accounts'; fi
+    if [[ -r /etc/shadow ]]; then
+        shadow=$(awk -F: '$2=="" {print $1}' /etc/shadow) || return 1
+        [[ -z $shadow ]] || finding "Empty password fields for: $shadow"
+        if awk -F: '$1=="root" && $2 !~ /^[!*]/ {ok=1} END {exit !ok}' /etc/shadow; then
+            finding 'Root password is usable. Verify independent sudo and console recovery before deciding on locking'
+        fi
+    else finding 'Root privilege required to inspect shadow'; fi
+    groups=$(getent group sudo) || groups=
+    say "ADMINS  ${groups:-No sudo group found}"
+    if have visudo; then visudo -c >/dev/null 2>&1 || finding 'sudo policy unavailable or invalid'; else finding 'visudo unavailable'; fi
+    if have sshd && sshd -t 2>/dev/null && config=$(sshd -T 2>/dev/null); then
+        awk '/^(port|permitrootlogin|passwordauthentication|authenticationmethods|kbdinteractiveauthentication|maxauthtries|kexalgorithms) / {print "SSH     " $0}' <<< "$config"
+        grep -Fxiq 'permitrootlogin no' <<< "$config" || finding 'Review root login in effective SSH policy'
+        grep -Fxiq 'passwordauthentication no' <<< "$config" || finding 'Review SSH password access and key enrollment'
+        finding 'Verify Match policies and MFA using each administrator login context'
+    else finding 'Cannot validate effective SSH configuration'; fi
+    if have ufw && output=$(ufw status verbose 2>/dev/null); then
+        say "$output"; grep -Fxq 'Status: active' <<< "$output" || finding 'UFW inactive; verify the active firewall backend'
+    else finding 'Inspect nftables or the active host firewall and allowed management sources'; fi
+    if have aa-status; then
+        if aa-status --enabled && armor=$(aa-status --enforced 2>/dev/null) && [[ $armor =~ ^[0-9]+$ && $armor -gt 0 ]]; then
+            say "APPARMOR $armor profiles in enforce mode"
+        else finding 'AppArmor kernel activation or enforced profiles unverified'; fi
+    else finding 'Install AppArmor tooling to verify enforced profiles'; fi
+    ntp=$(timedatectl show -p NTPSynchronized --value 2>/dev/null) || ntp=
+    [[ $ntp == yes ]] || finding 'Clock synchronization unverified; inspect chrony or systemd-timesyncd'
+    if have apt-mark && holds=$(apt-mark -o Dir::Cache::pkgcache='' -o Dir::Cache::srcpkgcache='' showhold 2>/dev/null); then
+        if [[ -n $holds ]]; then finding "Review package holds: $holds"; else say 'APT     No package holds'; fi
+    else finding 'Package holds unverified'; fi
+    if have apt-cache; then
+        start_animation 'Reading package origins'
+        origins=$(apt-cache -o Dir::Cache::pkgcache='' -o Dir::Cache::srcpkgcache='' policy 2>/dev/null) || origins=
+        stop_animation
+        awk '/release .*o=/ {print "REPO    " $0}' <<< "$origins"
+        if [[ $OS_ID == ubuntu ]]; then
+            grep -F "o=Ubuntu," <<< "$origins" | grep -F "a=$OS_SUITE-security," >/dev/null ||
+                finding "Ubuntu $OS_SUITE-security pocket absent from cached policy; verify source lists and cache freshness"
+        else
+            grep -F "o=Debian," <<< "$origins" | grep -F "n=$OS_SUITE-security," >/dev/null ||
+                finding "Debian $OS_SUITE-security archive absent from cached policy; verify source lists and cache freshness"
+        fi
+    fi
+    if [[ $OS_ID == ubuntu ]]; then
+        finding 'Verify Ubuntu Pro security-status and entitlement for Universe, ESM Apps/Infra and third-party packages'
+    elif have check-support-status; then
+        output=$(check-support-status 2>/dev/null); resolved=$?
+        if ((resolved != 0)) || [[ -n $output ]]; then finding "Review Debian package support status: $output"; fi
+    else finding 'Package-level support inventory requires debian-security-support'; fi
+    if [[ -e /run/reboot-required ]]; then finding 'Package-maintainer reboot marker present'
+    else say 'BOOT    No package-maintainer reboot marker'; fi
+    for p in /boot /home /tmp /var/tmp /dev/shm /proc /var/log/audit; do
+        [[ -e $p ]] || continue
+        if actual=$(findmnt -no TARGET,OPTIONS -T "$p" 2>/dev/null); then say "MOUNT   $p via $actual"; else finding "Cannot resolve mount for $p"; fi
+    done
+    finding 'Review mount flags, bootloader access, kernel command line, USB/removable media, IPv6 and network role with platform owner'
+    finding 'Review su/PAM authorization, password aging, privileged group membership and remote account sources'
+    say 'TOOLS   Legacy chkrootkit automation retired. Review site detection coverage and last successful alert delivery.'
+}
+# Inventory has three columns: installed binary package, installed version, base name.
+# Individual v1 tasks. A choice displays its scope before any change.
+PLATFORM_ROWS=(
+    'ipv6|Disable IPv6 at the next boot'
+    'modules|Choose kernel modules to block at next boot'
+    'usb-storage|Block USB mass storage at next boot'
+    'ufw|Install and enable UFW; retain existing rules'
+    'apparmor|Install AppArmor and enforce selected profiles'
+    'chrony|Install and enable Chrony time synchronization'
+    'chkrootkit|Install and schedule a daily rootkit check'
+    'root-login|Lock the root password and deny root SSH login'
+    'restrict-su|Restrict su to wheel or sudo members'
+    'grub|Protect grub.cfg and enable boot-time auditing'
+    'enroll-otp|Enroll the invoking sudo user with Google Authenticator'
+    'misc|Configure login banners, MOTD, journal and core limits'
+    'lynis|Install Lynis and run a local system audit'
+)
+
+platform_description() {
+    local row
+    for row in "${PLATFORM_ROWS[@]}"; do
+        if [[ ${row%%|*} == "$PLATFORM" ]]; then printf '%s\n' "${row#*|}"; return 0; fi
+    done
+    return 1
+}
+
+platform_install() {
+    local pkg status
+    local -a needed=()
+    for pkg in "$@"; do
+        status=$(dpkg-query -W -f='${db:Status-Status}' "$pkg" 2>/dev/null) || status=
+        [[ $status == installed ]] || needed+=("$pkg")
+    done
+    (( ${#needed[@]} )) || return 0
+    apt-get -s install --no-install-recommends -- "${needed[@]}" || return 1
+    printf 'Type INSTALL to accept this package plan: '
+    local reply
+    read -r reply && [[ $reply == INSTALL ]] || return 1
+    apt-get -o APT::Get::Assume-Yes=false install --no-install-recommends -- "${needed[@]}"
+}
+
+platform_modules() {
+    local module content='' selected
+    local -a rows=() modules
+    if [[ $PLATFORM == usb-storage ]]; then modules=(usb_storage)
+    else
+        for module in cramfs dccp firewire_core firewire_ohci floppy freevxfs hfs hfsplus i2c_piix4 jffs2 joydev pcspkr psmouse rds sctp squashfs tipc udf vfat; do
+            if [[ -d /sys/module/$module ]]; then rows+=("$module|Currently loaded")
+            else rows+=("$module|Not currently loaded"); fi
+        done
+        pick_rows 'Block modules at next boot' multi '' "${rows[@]}" || return $?
+        IFS=, read -ra modules <<< "$PICKED"
+    fi
+    for module in "${modules[@]}"; do
+        content+="blacklist $module"$'\n'"install $module /bin/false"$'\n'
+    done
+    selected=/etc/modprobe.d/91-cis-"$PLATFORM".conf
+    have update-initramfs && record rebuild initramfs - &&
+        write_config "$selected" 644 "$content" && update-initramfs -u
+}
+
+platform_ufw() {
+    local ports entry status
+    # An inactive firewall can cut off an SSH session before new rules are verified.
+    if [[ $(tty) != /dev/tty[0-9]* && $(tty) != /dev/ttyS* && $(tty) != /dev/hvc* ]]; then
+        fail 'Enable the firewall from the local or VM console. For remote SSH allowances use Configure access.'; return 1
+    fi
+    platform_install ufw || return 1
+    status=$(ufw status) || return 1
+    ports=$(live_ports) || ports=''
+    printf 'Detected SSH ports: %s\nAdditional allowed ports (e.g. 22/tcp 443/tcp, or blank): ' "${ports:-none verified}"
+    local extras; read -r extras || return 1
+    local -a rules; read -ra rules <<< "$extras"
+    for entry in "${rules[@]}"; do
+        [[ $entry =~ ^([1-9][0-9]{0,4})/(tcp|udp)$ && ${BASH_REMATCH[1]} -le 65535 ]] || return 1
+    done
+    for entry in /etc/ufw/user.rules /etc/ufw/user6.rules /etc/default/ufw /etc/ufw/ufw.conf; do snapshot file "$entry" || return 1; done
+    if grep -Fxq 'Status: inactive' <<< "$status"; then record firewall previous inactive || return 1
+    elif grep -Fxq 'Status: active' <<< "$status"; then record firewall previous active || return 1
+    else return 1; fi
+    while read -r entry; do [[ -z $entry ]] || ufw allow "$entry/tcp" || return 1; done <<< "$ports"
+    for entry in "${rules[@]}"; do ufw allow "$entry" || return 1; done
+    ufw default deny incoming && ufw default allow outgoing && ufw logging on && ufw --force enable && ufw status verbose
+}
+
+platform_run() {
+    local content path reply admin=${SUDO_USER:-} status profile desc home mode
+    local -a rows profiles
+    desc=$(platform_description) || return 2
+    say "PLAN    $desc"
+    [[ $MODE == apply ]] || return 0
+    [[ -t 0 && -t 1 ]] || { fail 'Platform changes require an interactive terminal'; return 1; }
+    printf 'Type APPLY to continue: '
+    if ! read -r reply || [[ $reply != APPLY ]]; then say Cancelled; return 0; fi
+    new_run || return 1
+    case $PLATFORM in
+        ipv6)
+            write_config /etc/sysctl.d/91-cis-ipv6.conf 644 $'net.ipv6.conf.all.disable_ipv6 = 1\nnet.ipv6.conf.default.disable_ipv6 = 1\nnet.ipv6.conf.lo.disable_ipv6 = 1' ;;
+        modules|usb-storage) platform_modules ;;
+        ufw) platform_ufw ;;
+        chrony) platform_install chrony && track_timer chrony.service && chronyc tracking ;;
+        apparmor)
+            platform_install apparmor apparmor-utils && systemctl enable --now apparmor.service || return 1
+            rows=()
+            for path in /etc/apparmor.d/*; do
+                [[ -f $path && ! -L $path ]] || continue
+                profile=${path##*/}
+                [[ $profile =~ ^[[:alnum:]_.-]+$ && $profile != *.dpkg-* && $profile != *.bak ]] || continue
+                apparmor_parser -N "$path" 2>/dev/null | grep . >/dev/null && rows+=("$profile|Enforce packaged profile")
+            done
+            (( ${#rows[@]} )) || { finding 'No loadable AppArmor profiles found'; return 0; }
+            pick_rows 'AppArmor profiles to enforce' multi '' "${rows[@]}" || return $?
+            IFS=, read -ra profiles <<< "$PICKED"
+            for profile in "${profiles[@]}"; do aa-enforce "/etc/apparmor.d/$profile" || return 1; done
+            aa-status ;;
+        chkrootkit)
+            platform_install chkrootkit || return 1
+            if [[ -f /etc/chkrootkit/chkrootkit.conf && -x /etc/cron.daily/chkrootkit ]]; then
+                path=/etc/chkrootkit/chkrootkit.conf
+                content=$(sed '/^[[:space:]]*RUN_DAILY=/d' "$path") || return 1
+                write_config "$path" 640 "$content"$'\nRUN_DAILY="true"' || return 1
+                finding 'Verify cron is active and chkrootkit alerts reach the administrator'
+            elif systemctl cat chkrootkit.timer >/dev/null 2>&1; then track_timer chkrootkit.timer
+            else fail 'No packaged chkrootkit timer or daily cron entry was found'; return 1; fi ;;
+        root-login)
+            [[ -n $admin && $admin != root ]] && id -Gn "$admin" | tr ' ' '\n' | grep -Fxq sudo &&
+                visudo -c >/dev/null && sudo -l -U "$admin" >/dev/null && sshd -t || return 1
+            path=/etc/ssh/sshd_config.d/00-cis-no-root.conf
+            record reload ssh - && write_config "$path" 600 'PermitRootLogin no' && sshd -t &&
+                sshd -T | grep -Fx 'permitrootlogin no' >/dev/null && systemctl reload ssh.service || return 1
+            status=$(passwd -S root) || return 1
+            case $status in 'root L '*) ;; 'root P '*) passwd -l root ;; *) fail 'Review local root account status'; return 1 ;; esac ;;
+        restrict-su)
+            [[ -n $admin && $admin != root ]] && id -Gn "$admin" | tr ' ' '\n' | grep -Fxq sudo || return 1
+            pick_rows 'Group permitted to use su' single '' 'wheel|Create if absent and add the invoking administrator' 'sudo|Use existing sudo members' || return $?
+            local group=sudo
+            if [[ $PICKED == 1 ]]; then
+                group=wheel
+                getent group wheel >/dev/null || groupadd --system wheel || return 1
+                usermod -aG wheel "$admin" || return 1
+            fi
+            path=/etc/pam.d/su
+            [[ -f $path ]] && find /lib /usr/lib -name pam_wheel.so -print 2>/dev/null | grep . >/dev/null || return 1
+            content=$(awk '!/^auth required pam_wheel\.so use_uid group=(sudo|wheel)$/' "$path") || return 1
+            write_config "$path" 644 "auth required pam_wheel.so use_uid group=$group"$'\n'"$content" ;;
+        grub)
+            [[ -f /boot/grub/grub.cfg ]] && have update-grub || return 1
+            snapshot file /boot/grub/grub.cfg &&
+                write_config /etc/default/grub.d/91-cis-audit.cfg 644 'GRUB_CMDLINE_LINUX="$GRUB_CMDLINE_LINUX audit=1"' &&
+                update-grub && chown root:root /boot/grub/grub.cfg && chmod 600 /boot/grub/grub.cfg ;;
+        enroll-otp)
+            [[ -n $admin && $admin != root ]] || { fail 'Run with sudo from the account to enroll'; return 1; }
+            home=$(getent passwd "$admin" | cut -d: -f6) || return 1
+            [[ $home == /* && ! -e $home/.google_authenticator && ! -L $home/.google_authenticator ]] ||
+                { fail 'Existing or unknown enrollment; inspect it before rotating credentials'; return 1; }
+            platform_install libpam-google-authenticator && sudo -H -u "$admin" -- google-authenticator ;;
+        misc)
+            for path in /etc/issue /etc/issue.net; do write_config "$path" 644 'Authorized access only.' || return 1; done
+            for path in /etc/pam.d/login /etc/pam.d/sshd; do
+                [[ -f $path ]] || continue
+                content=$(sed -E '/^[[:space:]]*session[[:space:]].*pam_motd\.so/s/^/# /' "$path") || return 1
+                mode=$(stat -c %a "$path") || return 1
+                write_config "$path" "$mode" "$content" || return 1
+            done
+            if [[ ! -d /etc/systemd/journald.conf.d ]]; then mkdir -m 755 /etc/systemd/journald.conf.d || return 1; fi
+            record reload journald - && write_config /etc/systemd/journald.conf.d/91-cis.conf 644 $'[Journal]\nStorage=persistent' &&
+                write_config /etc/security/limits.d/91-cis-core.conf 644 $'* soft core 0\n* hard core 0' &&
+                systemctl restart systemd-journald && journalctl --flush ;;
+        lynis) platform_install lynis && lynis audit system ;;
+    esac
+}
+
+cleanup_inventory() {
+    dpkg-query -W -f='${db:Status-Status}\t${binary:Package}\t${Version}\t${Package}\n' |
+        awk -F '\t' '$1=="installed" {print $2 "\t" $3 "\t" $4}'
+}
+
+cleanup_candidates() {
+    local inventory simulated native
+    inventory=$(cleanup_inventory) || return 1
+    if [[ $ACTION == remove-legacy ]]; then
+        awk -F '\t' '$3 ~ /^(telnetd|nis|yp-tools|rsh-client|rsh-redone-client|xinetd)$/ {print $1 "|" $2}' <<< "$inventory"
+    else
+        native=$(dpkg --print-architecture) || return 1
+        simulated=$(apt-get -s autoremove) || return 1
+        # Match APT's exact package identity, including architecture where present.
+        awk -F '\t' -v native="$native" 'NR==FNR {
+                ver[$1]=$2; if ($1 == $3 ":" native) ver[$3]=$2; next
+            }
+            {split($0,a," "); if (a[1]=="Remv" && a[2] in ver) print a[2] "|" ver[a[2]]}' \
+            <(printf '%s\n' "$inventory") <(printf '%s\n' "$simulated")
+    fi
+}
+
+cleanup_packages() {
+    local candidates row selected='' plan reply again rc
+    local -a rows pkgs command
+    candidates=$(cleanup_candidates) || return 1
+    if [[ -z $candidates ]]; then say 'No installed cleanup candidates in this category.'; return 0; fi
+    mapfile -t rows <<< "$candidates"
+    pkgs=()
+    if [[ $CLEANUP_SELECTION == manual ]]; then
+        [[ -t 0 && -t 1 ]] || { die_usage 'Manual package selection requires a terminal'; return 2; }
+        pick_rows 'Packages to remove  /  installed version' multi '' "${rows[@]}" || {
+            rc=$?; if (( rc == 10 )); then say 'Cancelled'; return 0; fi; return "$rc"; }
+        selected=$PICKED
+    fi
+    for row in "${rows[@]}"; do
+        row=${row%%|*}
+        if [[ $CLEANUP_SELECTION == auto || ,$selected, == *,"$row",* ]]; then pkgs+=("$row"); fi
+    done
+    (( ${#pkgs[@]} )) || { say 'No packages selected.'; return 0; }
+    command=(apt-get -o APT::Get::AutomaticRemove=false -o APT::Get::Assume-Yes=false)
+    if [[ $ACTION == remove-legacy ]]; then command+=(purge); else command+=(remove); fi
+    command+=(-- "${pkgs[@]}")
+    plan=$("${command[0]}" -s "${command[@]:1}") || return 1
+    printf '\nAPT removal preview\n%s\n' "$plan"
+    [[ $MODE == apply ]] || return 0
+    [[ -t 0 && -t 1 ]] || { fail 'Package removal requires a terminal'; return 1; }
+    printf 'Type REMOVE to apply this APT plan: '
+    if ! read -r reply || [[ $reply != REMOVE ]]; then say 'Cancelled'; return 0; fi
+    again=$("${command[0]}" -s "${command[@]:1}") || return 1
+    [[ $again == "$plan" ]] || { fail 'The APT plan changed. Review a fresh preview.'; return 1; }
+    NEEDRESTART_SUSPEND=1 "${command[@]}"
+}
+
+packages() {
+    local -a args
+    local reply plan
+    if [[ $ACTION == install-tools ]]; then
+        args=(install --no-install-recommends dialog auditd needrestart aide aide-common
+            clamav clamav-freshclam apparmor apparmor-utils unattended-upgrades
+            cracklib-runtime wamerican libpam-pwquality libpwquality-tools lynis)
+        if systemctl is-active --quiet crowdsec-firewall-bouncer.service 2>/dev/null; then
+            finding 'Keeping the active host CrowdSec firewall bouncer. Verify its SSH decisions and enforcement'
+        else args+=(fail2ban python3-systemd); fi
+        if [[ $OS_ID == debian ]]; then args+=(debian-security-support); fi
+    else args=(--with-new-pkgs upgrade); fi
+    [[ -t 0 && -t 1 ]] || { fail 'Package transactions require an interactive terminal'; return 1; }
+    printf 'Refresh APT indices and simulate the package transaction? [y/N] '
+    if ! read -r reply || [[ $reply != y && $reply != Y ]]; then say 'Cancelled'; return 0; fi
+    apt-get update || return 1
+    plan=$(apt-get --simulate --no-remove "${args[@]}") || return 1
+    say "$plan"
+    printf 'Apply this package transaction? Maintainer scripts may restart services. Recover packages separately. [y/N] '
+    if ! read -r reply || [[ $reply != y && $reply != Y ]]; then say 'Cancelled'; return 0; fi
+    NEEDRESTART_SUSPEND=1 apt-get --no-remove "${args[@]}" || return 1
+    if [[ $ACTION == install-tools ]]; then verify_password_checker || return 1; fi
+    plan=$(dpkg --audit) || return 1
+    if [[ -n $plan ]]; then finding "Incomplete package state: $plan"; fi
+    plan=$(apt-get --simulate --no-remove --with-new-pkgs upgrade) || return 1
+    if grep -Eq '^Inst |[1-9][0-9]* not upgraded' <<< "$plan"; then finding "Pending or held upgrades: $plan"; fi
+    say "KERNEL  Running $(uname -r)"
+    if have needrestart; then
+        needrestart -b -r l || finding 'Review needrestart kernel and service status'
+    else finding 'Install needrestart or compare running kernel and services with updated packages'; fi
+    [[ ! -e /run/reboot-required ]] || finding 'Reboot requested by a package maintainer'
+}
+init_aide() {
+    local p baseline=/var/lib/aide/aide.db output=/var/lib/aide/aide.db.new
+    if ! have aideinit || ! trusted_dir /var/lib/aide; then finding 'Install and configure packaged AIDE tooling first'; return 0; fi
+    for p in "$baseline" "$output" "$baseline.gz" "$output.gz"; do
+        [[ ! -e $p && ! -L $p ]] || { fail "Existing AIDE file $p; initialization refused"; return 1; }
+    done
+    new_run && record baseline "$baseline" initialized || return 1
+    # Pass canonical database/output explicitly. Never force replacement of an existing database.
+    aideinit -d "$baseline" -o "$output" || return 1
+    if [[ ! -s $baseline && -s $output && ! -L $output ]]; then
+        ln -- "$output" "$baseline" && rm -- "$output" || return 1
+    fi
+    [[ -s $baseline && ! -L $baseline ]] || return 1
+    say "Initialized $baseline. Preserve an independently protected copy."
+    finding 'Verify the packaged cron or timer schedule with --apply --controls aide after approving the baseline'
+}
+run_controls() {
+    local name before
+    for name in sysctl permissions auditd fail2ban pwquality updates clamav aide; do
+        if [[ $MODE == apply ]] && ! chosen "$name"; then continue; fi
+        before=$FINDINGS
+        if terminal_style; then
+            printf '\n%s  %s%s\n  %-9s | %s\n' "$UI_CYAN" "${name^^}" "$UI_RESET" STATUS DETAIL
+        else say "CHECK   $name"; fi
+        if [[ $MODE != apply ]]; then start_animation "Checking $name"; fi
+        "control_$name" || { fail "$name inspection or configuration failed"; return 1; }
+        stop_animation
+        if terminal_style && (( FINDINGS == before )); then result_row PASS "Completed $name checks with no findings"; fi
+    done
+}
+# Each row is label|description. Single-choice lists return the highlighted index.
+# Checklists return a comma-separated list of checked labels.
+dialog_rows() {
+    local title=$1 kind=$2 initial=$3
+    shift 3
+    local -a rows=("$@") items opts
+    local row tag detail output code i state all=0
+    while :; do
+        items=(); opts=(--backtitle 'AUREUM  /  CIS HARDENING' --title "$title"
+                        --clear --output-fd 3 --cancel-label Back)
+        for i in "${!rows[@]}"; do
+            row=${rows[i]}; tag=${row%%|*}; detail=${row#*|}
+            if [[ $kind == multi ]]; then
+                state=off
+                if (( all )) || [[ ,$initial, == *,"$tag",* ]]; then state=on; fi
+                items+=("$tag" "$detail" "$state")
+            else
+                items+=("$((i+1))" "$tag  |  $detail")
+            fi
+        done
+        if [[ $kind == multi ]]; then
+            opts+=(--extra-button --extra-label 'Select all' --separate-output --checklist
+                   'Space toggles a row. Select all checks every row for further editing.' 0 0 0)
+        else opts+=(--menu 'Use the arrow keys to move and Enter to choose.' 0 0 0); fi
+        code=0
+        output=$(LC_ALL="${menu_locale:-C}" dialog "${opts[@]}" "${items[@]}" 3>&1 1>&2) || code=$?
+        case $code in
+            0) [[ -n $output ]] || return 10
+               PICKED=${output//$'\n'/,}; return 0 ;;
+            3) all=1 ;;
+            1|255) return 10 ;;
+            *) return 2 ;;
+        esac
+    done
+}
+
+pick_rows() {
+    if have dialog; then dialog_rows "$@"; return $?; fi
+    local title=$1 kind=$2 initial=$3
+    shift 3
+    local -a rows=("$@") marks=()
+    local idx=0 key seq digits='' i row label desc number focus pointer mark checked result cols
+    local message=''
+    for row in "${rows[@]}"; do
+        label=${row%%|*}
+        if [[ ,$initial, == *,"$label",* ]]; then marks+=(1); else marks+=(0); fi
+    done
+    while :; do
+        printf '\e[H\e[2J%sAUREUM  /  CIS HARDENING%s   v%s\n\n%s\n' "$UI_CYAN" "$UI_RESET" "$VERSION" "$title"
+        cols=${COLUMNS:-80}
+        [[ $cols =~ ^[0-9]{1,3}$ ]] || cols=80
+        if (( cols >= 62 )); then
+            printf '     #  %-29s | %s\n' OPTION DETAILS
+        else printf '     #  OPTION\n'; fi
+        printf '%s\n' '  ---------------------------------------'
+        for i in "${!rows[@]}"; do
+            row=${rows[i]}; label=${row%%|*}; desc=${row#*|}
+            focus=''; pointer=' '; mark=''
+            if (( i == idx )); then focus=$UI_FOCUS; pointer=$UI_FOCUS_MARK; fi
+            if [[ $kind == multi ]]; then
+                if (( marks[i] )); then mark="[x] "; else mark="[ ] "; fi
+            fi
+            number=$((i+1))
+            [[ $kind != home || $label != Exit ]] || number=0
+            printf '%s %s %2d  ' "$focus" "$pointer" "$number"
+            if (( cols >= 62 )); then printf '%-29s | %s' "$mark$label" "$desc"
+            else printf '%s%s' "$mark" "$label"; fi
+            printf '%s\n' "$UI_RESET"
+        done
+        printf '\n%sUp/Down%s move   ' "$UI_CYAN" "$UI_RESET"
+        if [[ $kind == multi ]]; then printf 'Space toggle   a select all   Enter accept'
+        else printf 'Space/Enter select'; fi
+        printf '   q back\n%s%s%s%s' "$UI_AMBER" "$message" "$UI_RESET" "$digits"
+        IFS= read -rsn1 key || return 2
+        case $key in
+            $'\e')
+                IFS= read -rsn1 -t 0.3 seq || continue
+                [[ $seq == '[' || $seq == O ]] || continue
+                IFS= read -rsn1 -t 0.3 seq || continue
+                case $seq in
+                    A) idx=$(((idx+${#rows[@]}-1)%${#rows[@]})) ;;
+                    B) idx=$(((idx+1)%${#rows[@]})) ;;
+                esac
+                digits=''; message='' ;;
+            [0-9]) if (( ${#digits} < 2 )); then digits+=$key; fi ;;
+            a|A) if [[ $kind == multi ]]; then for i in "${!marks[@]}"; do marks[i]=1; done; fi ;;
+            q|Q) return 10 ;;
+            ' '|'')
+                if [[ -n $digits ]]; then
+                    number=$((10#$digits)); digits=''
+                    if [[ $kind == home && $number == 0 ]]; then number=${#rows[@]}; fi
+                    if (( number < 1 || number > ${#rows[@]} )); then message='Choose a listed row. '; continue; fi
+                    idx=$((number-1))
+                fi
+                if [[ $kind == multi ]]; then
+                    if [[ $key == ' ' ]]; then marks[idx]=$((1-marks[idx])); message=''; continue; fi
+                    result=''
+                    for checked in "${!rows[@]}"; do
+                        (( marks[checked] )) || continue
+                        result+=${result:+,}${rows[checked]%%|*}
+                    done
+                    if [[ -z $result ]]; then message='Select at least one control. '; continue; fi
+                    PICKED=$result
+                else PICKED=$((idx+1)); fi
+                printf '\n'; return 0 ;;
+        esac
+    done
+}
+
+MENU_ROWS=(
+    'Audit this host|Inspect current settings'
+    'Preview hardening plan|Read-only inspection'
+    'Apply host controls|Change selected settings'
+    'Configure access|SSH, MFA or firewall'
+    'Password aging|Named local accounts'
+    'Install security tools|Preview packages first'
+    'Upgrade packages|Preview upgrades first'
+    'Initialize AIDE|Create integrity baseline'
+    'Restore a run|Recover tracked settings'
+    'Confirm SSH access|Use a second session'
+    'Help|Commands and exit codes'
+    'Remove legacy packages|Installed legacy software'
+    'Remove unused dependencies|APT autoremove candidates'
+    'Additional v1 controls|Network, devices, boot, services and accounts'
+    'Exit|Close menu'
+)
+
+render_menu() {
+    local i n row
+    printf '\nAUREUM CIS HARDENING\n  #  %-29s | %s\n' OPERATION DETAILS
+    for i in "${!MENU_ROWS[@]}"; do
+        n=$(((i+1)%${#MENU_ROWS[@]})); row=${MENU_ROWS[i]}
+        printf '%3d  %-29s | %s\n' "$n" "${row%%|*}" "${row#*|}"
+    done
+}
+# Interactive menu builds the same validated arguments as the non-interactive CLI.
+interactive_menu() {
+    local choice role controls access admin source users mode run_id confirm
+    MENU_ARGS=()
+    while :; do
+        if [[ -t 0 ]] && terminal_style; then
+            pick_rows 'OPERATIONS' home '' "${MENU_ROWS[@]}" || return $?
+            choice=$((PICKED % ${#MENU_ROWS[@]}))
+        else
+            render_menu
+            read -r -p 'Choice: ' choice || return 2
+        fi
+        if [[ $choice =~ ^([1-9]|1[0-4])$ ]]; then
+            local row=${MENU_ROWS[choice-1]}
+            printf '\n  %-29s | %s\n\n' "${row%%|*}" "${row#*|}"
+        fi
+        case $choice in
+            1) MENU_ARGS=(--audit); return 0 ;;
+            2|3)
+                if [[ -t 0 ]] && terminal_style; then
+                    pick_rows 'HOST ROLE' single '' 'server|Endpoint or application host' 'router|Forwards network traffic' || { [[ $? == 10 ]] && continue; return 2; }
+                    if [[ $PICKED == 1 ]]; then role=server; else role=router; fi
+                    pick_rows 'HOST CONTROLS' multi sysctl,permissions \
+                        'sysctl|Kernel and network settings' 'permissions|File ownership and modes' \
+                        'auditd|System audit rules' 'fail2ban|SSH jail' 'pwquality|Password quality' \
+                        'updates|Security update schedule' 'clamav|Malware scanning' 'aide|File integrity checks' || { [[ $? == 10 ]] && continue; return 2; }
+                    controls=$PICKED
+                else
+                    read -r -p 'Host role [server/router] (server): ' role || return 2
+                    printf '%s\n' 'Available controls: sysctl, permissions, auditd, fail2ban, pwquality, updates, clamav, aide.'
+                    read -r -p 'Comma-separated controls (sysctl,permissions): ' controls || return 2
+                    role=${role:-server}
+                    controls=${controls:-sysctl,permissions}
+                fi
+                if [[ $choice == 2 ]]; then
+                    MENU_ARGS=(--dry-run --role "$role" --controls "$controls")
+                else
+                    printf 'Apply controls %s to the %s host. Review backups and console access first.\n' "$controls" "$role"
+                    read -r -p 'Type APPLY to proceed: ' confirm || return 2
+                    [[ $confirm == APPLY ]] || continue
+                    MENU_ARGS=(--apply --role "$role" --controls "$controls")
+                fi
+                return 0 ;;
+            4)
+                if [[ -t 0 ]] && terminal_style; then
+                    pick_rows 'ACCESS POLICY' single '' 'ssh|Key-only access' 'mfa|Enrolled SSH users' 'firewall|Allow management source' || { [[ $? == 10 ]] && continue; return 2; }
+                    local options=(ssh mfa firewall)
+                    access=${options[PICKED-1]}
+                else read -r -p 'Access change [ssh/mfa/firewall]: ' access || return 2; fi
+                read -r -p 'Non-root sudo administrator: ' admin || return 2
+                MENU_ARGS=(--apply --access "$access" --admin "$admin")
+                if [[ $access == firewall ]]; then
+                    read -r -p 'Management source CIDR: ' source || return 2
+                    MENU_ARGS+=(--source "$source")
+                fi
+                printf '%s\n' 'Access changes require a live SSH administrator session and a second session to confirm.'
+                read -r -p 'Type APPLY to proceed: ' confirm || return 2
+                [[ $confirm == APPLY ]] || continue
+                return 0 ;;
+            5)
+                if [[ -t 0 ]] && terminal_style; then
+                    pick_rows 'PASSWORD AGING' single '' 'dry-run|Preview account changes' 'apply|Change maximum age' || { [[ $? == 10 ]] && continue; return 2; }
+                    local options=(dry-run apply)
+                    mode=${options[PICKED-1]}
+                else read -r -p 'Mode [dry-run/apply] (dry-run): ' mode || return 2; fi
+                read -r -p 'Local human accounts, comma separated: ' users || return 2
+                mode=${mode:-dry-run}
+                case $mode in dry-run|apply) ;; *) say 'Choose dry-run or apply.'; continue ;; esac
+                MENU_ARGS=("--$mode" --password-expiry-days 90 --users "$users")
+                if [[ $mode == apply ]]; then
+                    printf '%s\n' 'A password older than 90 days may become due immediately. Review MFA paths first.'
+                    read -r -p 'Type APPLY to proceed: ' confirm || return 2
+                    [[ $confirm == APPLY ]] || continue
+                fi
+                return 0 ;;
+            6|7|8)
+                case $choice in
+                    6) MENU_ARGS=(--apply --install-tools) ;;
+                    7) MENU_ARGS=(--apply --upgrade) ;;
+                    8) MENU_ARGS=(--apply --init-aide) ;;
+                esac
+                printf 'Selected %s. Package operations have no package rollback; AIDE baselines are retained.\n' "${MENU_ARGS[1]}"
+                read -r -p 'Type APPLY to proceed: ' confirm || return 2
+                [[ $confirm == APPLY ]] || continue
+                return 0 ;;
+            9|10)
+                read -r -p 'Recorded run ID: ' run_id || return 2
+                if [[ $choice == 9 ]]; then
+                    MENU_ARGS=(--restore "$run_id")
+                    read -r -p 'Type RESTORE to proceed: ' confirm || return 2
+                    [[ $confirm == RESTORE ]] || continue
+                else
+                    MENU_ARGS=(--confirm-access "$run_id")
+                fi
+                return 0 ;;
+            14)
+                pick_rows 'Additional hardening controls' single '' "${PLATFORM_ROWS[@]}" || { [[ $? == 10 ]] && continue; return 2; }
+                local task=${PLATFORM_ROWS[PICKED-1]%%|*}
+                MENU_ARGS=(--apply --platform "$task"); return 0 ;;
+            11) usage ;;
+            12|13)
+                local category=remove-legacy
+                [[ $choice != 13 ]] || category=remove-unused
+                pick_rows 'Package selection' single '' 'Auto|Select all category candidates' 'Manual|Choose individual packages or select all' || { [[ $? == 10 ]] && continue; return 2; }
+                if [[ $PICKED == 1 ]]; then mode=auto; else mode=manual; fi
+                MENU_ARGS=(--apply "--$category" "$mode"); return 0 ;;
+            0) return 10 ;;
+            *) printf '%s\n' 'Choose a listed number.' ;;
+        esac
+    done
+}
+
+main() {
+    PATH=/usr/sbin:/usr/bin:/sbin:/bin
+    local menu_locale=${menu_locale:-${LC_ALL:-${LC_CTYPE:-${LANG:-C}}}}
+    palette
+    export PATH LC_ALL=C
+    unset CDPATH
+    set -o pipefail
+    local result=0 legacy pending
+    parse "$@" || result=$?
+    if ((result == 10)); then return 0; fi
+    ((result == 0)) || return "$result"
+    if [[ -t 0 && -t 1 ]] && { (( $# == 0 )) || [[ $# == 1 && $1 == --no-animation ]]; }; then
+        INTERACTIVE=1
+    fi
+    if ((INTERACTIVE)); then
+        [[ -t 0 && -t 1 ]] || { die_usage 'Interactive mode requires a terminal'; return 2; }
+        while :; do
+            result=0
+            interactive_menu || result=$?
+            if ((result == 10)); then return 0; fi
+            ((result == 0)) || return "$result"
+            ((ANIMATION)) || MENU_ARGS+=(--no-animation)
+            # Each operation gets fresh counters, traps and transaction state.
+            ( INTERACTIVE=0; main "${MENU_ARGS[@]}" ) || result=$?
+            case $result in
+                0) result_row DONE 'Operation complete.' ;;
+                3) result_row REVIEW 'See findings above.' ;;
+                130|143) return "$result" ;;
+                *) result_row ERROR "Operation stopped (exit $result). See detail above." ;;
+            esac
+            read -r -p 'Press Enter to return to the menu: ' || return 0
+        done
+    fi
+    preflight || return $?
+    trap cleanup EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM HUP
+    say "Aureum CIS Hardening $VERSION | mode=$MODE | role=$ROLE"
+    legacy=$(legacy_paths) || return 1
+    if [[ -n $legacy ]]; then
+        finding "Legacy v1 configuration. Compare against original backups before migrating:
+$legacy"
+        if [[ $MODE == apply ]]; then fail 'Reconcile v1 drop-ins/managed blocks, then repeat dry-run'; return 1; fi
+    fi
+    if [[ $MODE == audit || $MODE == dry-run ]] && [[ $ACTION != restore && $ACTION != confirm-access ]]; then
+        if [[ $MODE == dry-run ]]; then say "PLAN    role=$ROLE controls=$CONTROLS operation=${ACTION:-baseline} access=${ACCESS:-none}; no changes"; fi
+        if [[ $ACTION == remove-legacy || $ACTION == remove-unused ]]; then cleanup_packages || return $?
+        elif [[ $ACTION == platform ]]; then platform_run || return $?
+        elif [[ $ACTION == aging ]]; then age_accounts || return 1
+        else run_controls && host_audit || return 1; fi
+    else
+        umask 077
+        secure_state || { fail 'Cannot open protected transaction state'; return 1; }
+        case $ACTION in
+            restore) restore_run || { fail "Restore incomplete: $RUN_ID"; return 1; }; return 0 ;;
+            confirm-access) confirm_access || { fail "Could not confirm access for $RUN_ID; check pending recovery state"; return 1; }; return 0 ;;
+        esac
+        for pending in "$STATE"/*/pending "$STATE"/*/in-progress; do
+            [[ ! -e $pending ]] || { fail "Finish or restore pending transaction at $pending"; return 1; }
+        done
+        case $ACTION in
+            access) access_transaction || {
+                if [[ -n $RUN && -e $RUN/pending ]]; then restore_run || fail "Automatic restore incomplete: $RUN_ID"; fi
+                fail 'Access transaction failed'; return 1; } ;;
+            aging) if ! age_accounts; then
+                    if [[ -n $RUN ]]; then restore_run || fail "Automatic restore incomplete: $RUN_ID"; fi
+                    fail 'Password aging operation failed'; return 1
+                fi
+                [[ -z $RUN ]] || rm -f -- "$RUN/in-progress" || return 1 ;;
+            platform)
+                local task_rc=0
+                platform_run || task_rc=$?
+                if (( task_rc != 0 )); then
+                    if [[ -n $RUN ]]; then restore_run || { fail "Restore incomplete: $RUN_ID"; return 1; }; fi
+                    if (( task_rc == 10 )); then say Cancelled; return 0; fi
+                    fail "Platform task stopped: $PLATFORM"; return 1
                 fi
                 [[ -z $RUN ]] || rm -f -- "$RUN/in-progress" || return 1 ;;
             remove-legacy|remove-unused) cleanup_packages || return $? ;;

@@ -45,3 +45,12 @@ systemctl start "$ACCESS_UNIT.service"
 [[ -f $RUN/restored && ! -e $RUN/pending ]]
 [[ ! -e /etc/systemd/system/$ACCESS_UNIT.timer && ! -e /etc/systemd/system/$ACCESS_UNIT.service ]]
 printf 'ok - actual systemd timer and recovery service armed, ran and cleaned up\n'
+
+# Stage IPv6 policy on the disposable VM and restore it before a reboot.
+ipv6_file=/etc/sysctl.d/91-cis-ipv6.conf
+[[ ! -e $ipv6_file ]]
+printf 'APPLY\n' | script -qec "bash '$cli' --apply --platform ipv6" /dev/null
+grep -Fx 'net.ipv6.conf.lo.disable_ipv6 = 1' "$ipv6_file"
+bash "$cli" --restore "$(cat /var/lib/cis-hardening/latest)"
+[[ ! -e $ipv6_file ]]
+echo 'ok - staged IPv6 configuration and restored prior state'

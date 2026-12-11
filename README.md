@@ -43,7 +43,7 @@ sudo ./cis_hardening.sh --apply --controls sysctl,permissions,auditd,fail2ban,pw
 
 Available controls are `sysctl`, `permissions`, `auditd`, `fail2ban`, `pwquality`, `updates`, `clamav`, and `aide`. See [docs/SECURITY-CONTROLS.md](docs/SECURITY-CONTROLS.md) for what each control checks, changes, and leaves for an administrator to verify.
 
-The default role is `server`. Use `--role router` for a host that intentionally routes traffic. Before apply, check service listeners, console or out-of-band access, backups, application health, and any host-specific policy. The script does not enable or reset UFW. Its firewall access operation only adds SSH allow rules to an already active UFW firewall.
+The default role is `server`. Use `--role router` for a host that intentionally routes traffic. Before apply, check service listeners, console or out-of-band access, backups, application health, and any host-specific policy. Use the separate console UFW setup task to enable an inactive firewall. Its firewall access operation only adds SSH allow rules to an already active UFW firewall.
 
 ## Access changes and recovery
 
@@ -63,7 +63,7 @@ sudo ./cis_hardening.sh --restore RUN_ID
 
 Recovery is limited to the state recorded for that v2 run; it is not a system snapshot. It does not roll back installed or upgraded packages or undo changes made outside the run. AIDE initialization refuses to overwrite an existing baseline, and configuration restore preserves the AIDE baseline. An interrupted in-progress transaction blocks new apply operations until completed or restored. Retain console access and backups. Review the recovery limits in the security controls guide before applying changes.
 
-MFA mode requires an already configured and tested OTP-only PAM authentication stack and enrolled keys for every permitted SSH account. The script does not enroll OTP devices. The key-only SSH policy can interrupt automation or accounts that rely on passwords; verify an existing administrator public key first.
+MFA enforcement requires verified key and OTP enrollment for every account in an explicit SSH AllowUsers list. Enroll the invoking account from Additional v1 controls. For a standard SSH PAM common-auth include, the access operation can preview an OTP-only replacement, validate it, and install it under the SSH rollback watchdog after explicit confirmation. The key-only SSH policy can interrupt automation or accounts that rely on passwords; verify an existing administrator public key first.
 
 ## Optional 90-day password maximum age
 
@@ -91,6 +91,24 @@ Install and upgrade refresh APT indexes, simulate the transaction, and prohibit 
 The install-tools set supplies dependencies for the listed controls, including `needrestart`, auditd, AIDE, ClamAV, AppArmor utilities, unattended-upgrades, password-quality tools, and Lynis. Debian also installs its package-support inventory tool. Fail2ban and its systemd integration are added unless the host CrowdSec firewall bouncer is active; in that case, verify CrowdSec's SSH log acquisition and firewall enforcement. A Traefik bouncer covers proxied web traffic, not SSH. When both CrowdSec and Fail2ban are present, review whether their firewall decisions overlap.
 
 AIDE initialization creates an integrity baseline. Run it only after establishing that the host is in a trusted state. Configuration restore preserves the baseline; initialization refuses to overwrite an existing one. ClamAV scheduling records results in the system journal; delivery to a monitored destination must be configured separately.
+
+## Additional v1 controls
+
+Select **Additional v1 controls** to run one task at a time. Each choice has a matching CLI plan, for example `./cis_hardening.sh --dry-run --platform ipv6`.
+
+| Task | What Apply does |
+|---|---|
+| `ipv6` | Stages IPv6 disablement for all, default and loopback interfaces at next boot. |
+| `modules`, `usb-storage` | Blocks the chosen modules or USB storage driver and rebuilds the initramfs for the next boot. |
+| `ufw` | From a local/VM console, retains existing rules, adds detected SSH ports and selected TCP/UDP ports, sets defaults and enables logging and UFW. |
+| `apparmor`, `chrony` | Installs the relevant tooling and activates selected AppArmor profiles or the Chrony service. |
+| `chkrootkit`, `lynis` | Configures the packaged daily chkrootkit check or installs and runs a Lynis system audit. |
+| `root-login`, `restrict-su` | Locks the root password and denies root SSH login, or restricts su to wheel or sudo members. |
+| `grub` | Adds boot-time auditing through a GRUB drop-in and restricts access to grub.cfg. Existing kernel arguments are preserved. |
+| `enroll-otp` | Runs Google Authenticator enrollment as the invoking sudo account. Use Configure access → MFA for SSH enforcement and second-session verification. |
+| `misc` | Sets console and network login banners, suppresses PAM MOTD, configures persistent journaling and limits core dumps in new PAM sessions. |
+
+Tracked configuration files can be restored by run ID. Package changes, account locks, group membership, OTP enrollment and AppArmor profile-mode changes require separate recovery. Staged boot changes take effect after reboot. Configure and test access via console before locking accounts.
 
 ## Package cleanup
 
