@@ -121,6 +121,10 @@ ${BLD}USAGE${R}
 
 ${BLD}OPTIONS${R}
   -p, --profile P       l1-server (default) | l2-server | l1-workstation | l2-workstation
+                          Level 1  essential hardening, little or no impact on services
+                          Level 2  Level 1 + defence in depth (full auditing, stricter
+                                   lockdown); can restrict functionality
+                          workstation profiles keep desktop needs (GUI, Wi-Fi, USB) at Level 1
   -c, --controls LIST   comma list of control IDs or section numbers, e.g. 5.1,3.3.1,X
                         special values: failing (default), all
       --email ADDR      address for security notifications (default: root)
@@ -3027,9 +3031,9 @@ draw_main() {
     tui_gauge "$SCORE_SHOWN" "$gw"
     local info_plain=" PROFILE ◂ $prof ▸   │  ■ $NSEL selected  │  SCORE " info2=" $SCORE_SHOWN%  │  ✔ $CNT_PASS  ✘ $CNT_FAIL  ◆ $CNT_MAN  ↻ $CNT_PEND "
     local used=$((${#info_plain} + gw + ${#info2}))
-    local msg=""
-    if [[ -n $MSG ]] && ((SECONDS - MSG_T < 5)); then fit " ● $MSG" $((COLS - used)); msg=$FIT; else msg=${SPACES:0:COLS-used}; fi
+    local msg=${SPACES:0:COLS-used} msg_on=0
     ((COLS - used < 0)) && msg=""
+    [[ -n $MSG ]] && ((SECONDS - MSG_T < 6)) && msg_on=1
     OUT+="${E}2;1H${E}0;38;5;${P_DIM};48;5;${P_BG2}m PROFILE ${E}0;1;38;5;${P_ACC};48;5;${P_BG2}m◂ $prof ▸${E}0;38;5;240;48;5;${P_BG2}m   │  ${E}0;38;5;${P_ACC};48;5;${P_BG2}m■ ${E}0;1;38;5;231;48;5;${P_BG2}m$NSEL${E}0;38;5;${P_DIM};48;5;${P_BG2}m selected  ${E}0;38;5;240;48;5;${P_BG2}m│  ${E}0;38;5;${P_DIM};48;5;${P_BG2}mSCORE $GAUGE${E}0;1;38;5;231;48;5;${P_BG2}m $SCORE_SHOWN%${E}0;38;5;240;48;5;${P_BG2}m  │  ${E}0;38;5;84;48;5;${P_BG2}m✔ $CNT_PASS  ${E}0;38;5;203;48;5;${P_BG2}m✘ $CNT_FAIL  ${E}0;38;5;221;48;5;${P_BG2}m◆ $CNT_MAN  ${E}0;38;5;87;48;5;${P_BG2}m↻ $CNT_PEND ${E}0;38;5;222;48;5;${P_BG2}m$msg"
     # borders
     local lt=" ◆ CONTROLS " rt=" ◆ DETAILS "
@@ -3066,8 +3070,13 @@ draw_main() {
     done
     OUT+="${E}$((LINES - 1));1H${E}0;48;5;${P_BG2}m ${bl}${SPACES:0:COLS-blen-1}"
     local hint=" ↑↓ move  ←→ fold  ␣ select  ⏎ open  ⇥ buttons  a audit  d dry-run  x apply  p profile  s settings  / find  h levels  ? help  q quit"
-    fit "$hint" "$COLS"
-    OUT+="${E}${LINES};1H${E}0;38;5;${P_DIM};48;5;233m${FIT}"
+    if ((msg_on)); then # messages take over the key-hint line, where there is room for the whole text
+        fit " ● $MSG" "$COLS"
+        OUT+="${E}${LINES};1H${E}0;1;38;5;222;48;5;233m${FIT}"
+    else
+        fit "$hint" "$COLS"
+        OUT+="${E}${LINES};1H${E}0;38;5;${P_DIM};48;5;233m${FIT}"
+    fi
     printf '%s' "$OUT"
 }
 
@@ -3158,13 +3167,20 @@ input_dialog() {
         esac
     done
 }
-# list_dialog TITLE item... → LIST (index, -1 on Esc)
+# list_dialog TITLE item... → LIST (index, -1 on Esc).
+# Optional per item: LIST_DESC (description, wrapped) and LIST_NOTE (one highlighted line).
+LIST_DESC=() LIST_NOTE=()
 list_dialog() {
-    local title=$1 items k w=30
+    local title=$1 items k w=30 nd=${#LIST_DESC[@]} extra=0 dl=5 l
     shift
     items=("$@")
     for k in "${items[@]}"; do ((${#k} + 8 > w)) && w=$((${#k} + 8)); done
-    modal_frame "$w" $((${#items[@]} + 4)) "$title" "$P_ACC"
+    # With LIST_DESC set (one text per item) the box grows a panel describing the highlighted item.
+    if ((nd)); then
+        ((w < 76)) && w=76
+        extra=$((dl + 3))
+    fi
+    modal_frame "$w" $((${#items[@]} + 4 + extra)) "$title" "$P_ACC"
     LIST=${LIST_DEFAULT:-0}
     while true; do
         for k in "${!items[@]}"; do
@@ -3172,12 +3188,20 @@ list_dialog() {
             if ((k == LIST)); then mput $((MY + 1 + k)) "$MX" "${E}0;1;38;5;231;48;5;${P_ACC}m▶${FIT:1}"
             else mput $((MY + 1 + k)) "$MX" "${E}0;38;5;${P_TXT};48;5;${P_MODAL}m$FIT"; fi
         done
+        if ((nd)); then
+            local y=$((MY + ${#items[@]} + 2))
+            mput "$y" "$MX" "${E}0;38;5;240;48;5;${P_MODAL}m${HLINE:0:MW}"
+            wrap "${LIST_DESC[LIST]:-}" "$MW"
+            for ((k = 0; k < dl - 1; k++)); do mline $((y + 1 + k)) "${WRAP[k]:-}"; done
+            mline $((y + dl)) "${LIST_NOTE[LIST]:-}" a
+            mline $((y + dl + 1)) "↑↓ compare · Enter select · Esc cancel" d
+        fi
         read_key
         case $KEY in
             UP) ((LIST > 0)) && ((LIST--)) ;;
             DOWN) ((LIST < ${#items[@]} - 1)) && ((LIST++)) ;;
-            ENTER | SPACE) LIST_DEFAULT=0; return 0 ;;
-            ESC | q) LIST=-1 LIST_DEFAULT=0; return 1 ;;
+            ENTER | SPACE) LIST_DEFAULT=0 LIST_DESC=() LIST_NOTE=(); return 0 ;;
+            ESC | q) LIST=-1 LIST_DEFAULT=0 LIST_DESC=() LIST_NOTE=(); return 1 ;;
         esac
     done
 }
@@ -3594,11 +3618,37 @@ action_apply() {
         2) selected_in_order; run_ui apply ;;
     esac
 }
+profile_counts() { # level type → PC_ALL PC_FAIL (CIS checks in that profile / failing on this host)
+    local PROFILE_LVL=$1 PROFILE_TYPE=$2 i # in_profile reads these
+    PC_ALL=0 PC_FAIL=0
+    for ((i = 0; i < NCTL; i++)); do
+        [[ ${C_SEC[i]} == X ]] && continue
+        in_profile "$i" || continue
+        ((PC_ALL++))
+        [[ ${C_STATUS[i]} == fail ]] && ((PC_FAIL++))
+    done
+    return 0
+}
+PROFILE_ABOUT=(
+    "Essential hardening for servers. Practical settings that shrink the attack surface with little or no effect on normal services. The recommended starting point for most hosts."
+    "Level 1 plus defence in depth for high-security servers: the full auditd rule set, AppArmor in enforce mode, more kernel modules disabled, the graphical stack removed. Can restrict functionality, so dry-run and test first."
+    "Essential hardening for desktops and laptops. Same base as Level 1 Server, but keeps what a desktop needs: the graphical interface, Wi-Fi, Bluetooth, printing, USB drives and SSH forwarding."
+    "Level 1 Workstation plus defence in depth for machines that handle sensitive data: full auditing, and USB storage, Wi-Fi, Bluetooth, printing and automounting are switched off. Expect to lose some convenience."
+)
 action_profile() {
-    local items=("Level 1 · Server" "Level 2 · Server" "Level 1 · Workstation" "Level 2 · Workstation")
+    local items=("Level 1 · Server" "Level 2 · Server" "Level 1 · Workstation" "Level 2 · Workstation") k lv ty
     LIST_DEFAULT=$((PROFILE_LVL - 1))
     [[ $PROFILE_TYPE == W ]] && LIST_DEFAULT=$((PROFILE_LVL + 1))
+    LIST_DESC=("${PROFILE_ABOUT[@]}") LIST_NOTE=()
+    for k in 0 1 2 3; do
+        lv=$((k % 2 + 1)) ty=S
+        ((k > 1)) && ty=W
+        profile_counts "$lv" "$ty"
+        LIST_NOTE[k]="$PC_ALL checks · $PC_FAIL failing on this host"
+        ((k == LIST_DEFAULT)) && items[k]+="   (current)"
+    done
     list_dialog "CIS profile" "${items[@]}" || return
+    items[LIST]=${items[LIST]%   (current)}
     case $LIST in 0) PROFILE_LVL=1 PROFILE_TYPE=S ;; 1) PROFILE_LVL=2 PROFILE_TYPE=S ;; 2) PROFILE_LVL=1 PROFILE_TYPE=W ;; 3) PROFILE_LVL=2 PROFILE_TYPE=W ;; esac
     local before=$SCORE_SHOWN
     compute_score
