@@ -48,8 +48,56 @@ HELP
 }
 
 say() { stop_animation; printf '%s\n' "$*"; }
-finding() { stop_animation; FINDINGS=$((FINDINGS+1)); printf 'REVIEW  %s\n' "$*"; }
-fail() { stop_animation; FAILURES=$((FAILURES+1)); printf 'ERROR   %s\n' "$*" >&2; return 1; }
+# Lightweight terminal tables. Keep plain CLI records for scripts and logs.
+terminal_style() {
+    [[ -t 1 && ${TERM:-dumb} != dumb ]]
+}
+palette() {
+    UI_GREEN='' UI_AMBER='' UI_RED='' UI_CYAN='' UI_FOCUS='' UI_RESET=''
+    UI_OK='+' UI_NO='x' UI_WARN='!' UI_FOCUS_MARK='>'
+    terminal_style || return 0
+    case ${menu_locale:-} in
+        *[Uu][Tt][Ff]-8*|*[Uu][Tt][Ff]8*) UI_OK='✓'; UI_NO='✗'; UI_WARN='▲'; UI_FOCUS_MARK='›' ;;
+    esac
+    if [[ ! -v NO_COLOR ]]; then
+        UI_GREEN=$'\e[1;32m'; UI_AMBER=$'\e[1;33m'; UI_RED=$'\e[1;31m'
+        [[ $TERM != *256color* ]] || UI_AMBER=$'\e[38;5;214m'
+        UI_CYAN=$'\e[1;36m'; UI_FOCUS=$'\e[7m'; UI_RESET=$'\e[0m'
+    fi
+}
+
+result_row() {
+    local status=$1 detail=$2 color icon line width=${COLUMNS:-80}
+    case $status in
+        PASS|DONE) color=${UI_GREEN:-}; icon=${UI_OK:-+} ;;
+        REVIEW) color=${UI_AMBER:-}; icon=${UI_WARN:-!} ;;
+        *) color=${UI_RED:-}; icon=${UI_NO:-x} ;;
+    esac
+    [[ $width =~ ^[0-9]{1,3}$ ]] || width=80
+    (( width >= 30 )) || width=30
+    (( width <= 120 )) || width=120
+    while IFS= read -r line; do
+        printf '  %s%s %-7s%s | %s\n' "$color" "$icon" "$status" "${UI_RESET:-}" "$line"
+        color=''; icon=' '; status=''
+    done < <(printf '%s\n' "$detail" | fold -s -w "$((width-15))")
+}
+
+# A finding counts toward exit 3. Confirmed differences have their own visual status.
+finding() {
+    stop_animation; FINDINGS=$((FINDINGS+1))
+    if terminal_style; then result_row REVIEW "$*"; else printf 'REVIEW  %s\n' "$*"; fi
+}
+mismatch() {
+    if terminal_style; then
+        stop_animation; FINDINGS=$((FINDINGS+1)); result_row DRIFT "$*"
+    else finding "$*"; fi
+}
+fail() {
+    stop_animation; FAILURES=$((FAILURES+1))
+    if [[ -t 2 ]] && terminal_style; then result_row ERROR "$*" >&2
+    else printf 'ERROR   %s\n' "$*" >&2; fi
+    return 1
+}
 die_usage() { printf 'ERROR   %s\n' "$*" >&2; return 2; }
 have() { command -v "$1" >/dev/null 2>&1; }
 chosen() { [[ ,$CONTROLS, == *,"$1",* ]]; }
@@ -304,7 +352,9 @@ $settings" || return 1
         actual=$(sysctl -n "$key" 2>/dev/null) || { [[ $MODE != apply ]] || return 1; finding "Cannot inspect $key"; continue; }
         if [[ $actual != "$val" ]]; then
             [[ $MODE != apply ]] || return 1
-            finding "$key is $actual, expected $val"
+            mismatch "$key is $actual, expected $val"
+        elif terminal_style; then
+            stop_animation; result_row PASS "$key = $val (running kernel)"
         fi
     done <<< "$settings"
     if merged=$(systemd-analyze cat-config sysctl.d 2>/dev/null); then
@@ -339,12 +389,15 @@ control_permissions() {
         # Preserve root-only shadow access when the distribution already uses it.
         if [[ $group == shadow && $gid == root ]]; then group=root; fi
         target=$(printf '%o' "$((8#$mode & 8#$cap))") || return 1
-        if [[ $uid == 0 && $gid == "$group" && $target == "$mode" ]]; then continue; fi
+        if [[ $uid == 0 && $gid == "$group" && $target == "$mode" ]]; then
+            if terminal_style; then stop_animation; result_row PASS "$path  root:$group  $mode"; fi
+            continue
+        fi
         if [[ $MODE == apply ]]; then
             snapshot meta "$path" && chown "root:$group" "$path" && chmod "$target" "$path" || return 1
             expected_uid=$(stat -c '%u:%G:%a' "$path") || return 1
             [[ $expected_uid == "0:$group:$target" ]] || return 1
-        else finding "$path owner/mode $uid:$gid:$mode exceeds root:$group:$cap"; fi
+        else mismatch "$path owner/mode $uid:$gid:$mode exceeds root:$group:$cap"; fi
     done <<'PATHS'
 /etc/passwd root 644
 /etc/passwd- root 644
@@ -395,7 +448,7 @@ control_auditd() {
     if ! status=$(auditctl -s 2>/dev/null) || ! loaded=$(auditctl -l 2>/dev/null); then
         finding 'Kernel audit status requires audit privileges'; return 0
     fi
-    if ! grep -Eq '^enabled [12]$' <<< "$status"; then finding 'Kernel auditing disabled'; return 0; fi
+    if ! grep -Eq '^enabled [12]$' <<< "$status"; then mismatch 'Kernel auditing disabled'; return 0; fi
     if [[ $MODE == apply ]]; then
         write_config "$AUDIT_FILE" 640 "$rules" || return 1
         if [[ -n $AUDIT_LOGS ]]; then
@@ -408,7 +461,7 @@ control_auditd() {
     fi
     while read -r rule; do
         grep -Fxq -- "$rule" <<< "$loaded" && continue
-        if [[ $MODE != apply ]]; then finding "Kernel audit rule missing: $rule"; continue; fi
+        if [[ $MODE != apply ]]; then mismatch "Kernel audit rule missing: $rule"; continue; fi
         if grep -q '^enabled 2$' <<< "$status"; then finding 'Immutable kernel audit policy; rules staged for reboot'; return 0; fi
         read -r _ path _ <<< "$rule"
         record watch "$path" cis_identity && auditctl -w "$path" -p wa -k cis_identity || return 1
@@ -492,7 +545,7 @@ maxrepeat = 3
 enforce_for_root' || return 1
         verify_password_checker || return 1
     fi
-    if [[ ! -r $PW_FILE ]]; then finding 'Managed password quality policy missing'; fi
+    if [[ ! -r $PW_FILE ]]; then mismatch 'Managed password quality policy missing'; fi
     if grep -Eiq '^[[:space:]]*(minlen|minclass|difok|maxrepeat|enforce_for_root)[[:space:]=]' /etc/security/pwquality.conf; then
         finding 'Main pwquality.conf can override drop-ins; verify local policy'
     fi
@@ -641,7 +694,7 @@ arm_watchdog() {
     {
         printf '%s\n' '#!/bin/bash' 'PATH=/usr/sbin:/usr/bin:/sbin:/bin' 'export PATH LC_ALL=C' 'umask 077' 'set -o pipefail'
         declare -p STATE RUN_ID SYS_FILE SSH_FILE AUDIT_FILE F2B_FILE PW_FILE APT_FILE
-        declare -f say fail stop_animation trusted_dir allowed_path secure_state open_run watchdog_paths disarm_watchdog restore_files finish_restore restore_run
+        declare -f say fail terminal_style result_row stop_animation trusted_dir allowed_path secure_state open_run watchdog_paths disarm_watchdog restore_files finish_restore restore_run
         cat <<'RECOVERY'
 TMPFILE=''
 SPINNER=''
@@ -1087,6 +1140,7 @@ legacy_paths() {
 }
 host_audit() {
     local users shadow groups holds origins config p actual armor ntp output resolved
+    if terminal_style; then printf '\n%s  HOST AUDIT%s\n  %-9s | %s\n' "$UI_CYAN" "$UI_RESET" STATUS DETAIL; fi
     if users=$(awk -F: '$3==0 {print $1}' /etc/passwd); then
         [[ $users == root ]] || finding "Review UID-zero accounts: $users"
     else finding 'Cannot inspect local accounts'; fi
@@ -1197,53 +1251,149 @@ init_aide() {
     finding 'Verify the packaged cron or timer schedule with --apply --controls aide after approving the baseline'
 }
 run_controls() {
-    local name
+    local name before
     for name in sysctl permissions auditd fail2ban pwquality updates clamav aide; do
         if [[ $MODE == apply ]] && ! chosen "$name"; then continue; fi
-        say "CHECK   $name"
+        before=$FINDINGS
+        if terminal_style; then
+            printf '\n%s  %s%s\n  %-9s | %s\n' "$UI_CYAN" "${name^^}" "$UI_RESET" STATUS DETAIL
+        else say "CHECK   $name"; fi
         if [[ $MODE != apply ]]; then start_animation "Checking $name"; fi
         "control_$name" || { fail "$name inspection or configuration failed"; return 1; }
         stop_animation
+        if terminal_style && (( FINDINGS == before )); then result_row PASS "Completed $name checks with no findings"; fi
     done
 }
-render_menu() {
-    local accent='' gold='' bold='' reset='' review='+' maintain='+' recover='+' rule='------------------------------------'
-    if [[ -t 1 && ${TERM:-dumb} != dumb ]]; then
-        case ${menu_locale:-} in
-            *[Uu][Tt][Ff]-8*|*[Uu][Tt][Ff]8*) review='◎' maintain='⚙' recover='↶'; rule='────────────────────────────────────' ;;
+# Each row is label|description. Single-choice lists return the highlighted index.
+# Checklists return a comma-separated list of checked labels.
+pick_rows() {
+    local title=$1 kind=$2 initial=$3
+    shift 3
+    local -a rows=("$@") marks=()
+    local idx=0 key seq digits='' i row label desc number focus pointer mark checked result cols
+    local message=''
+    for row in "${rows[@]}"; do
+        label=${row%%|*}
+        if [[ ,$initial, == *,"$label",* ]]; then marks+=(1); else marks+=(0); fi
+    done
+    while :; do
+        printf '\e[H\e[2J%sAUREUM  /  CIS HARDENING%s   v%s\n\n%s\n' "$UI_CYAN" "$UI_RESET" "$VERSION" "$title"
+        cols=${COLUMNS:-80}
+        [[ $cols =~ ^[0-9]{1,3}$ ]] || cols=80
+        if (( cols >= 62 )); then
+            printf '     #  %-29s | %s\n' OPTION DETAILS
+        else printf '     #  OPTION\n'; fi
+        printf '%s\n' '  ---------------------------------------'
+        for i in "${!rows[@]}"; do
+            row=${rows[i]}; label=${row%%|*}; desc=${row#*|}
+            focus=''; pointer=' '; mark=''
+            if (( i == idx )); then focus=$UI_FOCUS; pointer=$UI_FOCUS_MARK; fi
+            if [[ $kind == multi ]]; then
+                if (( marks[i] )); then mark="[x] "; else mark="[ ] "; fi
+            fi
+            number=$((i+1))
+            [[ $kind != home || $label != Exit ]] || number=0
+            printf '%s %s %2d  ' "$focus" "$pointer" "$number"
+            if (( cols >= 62 )); then printf '%-29s | %s' "$mark$label" "$desc"
+            else printf '%s%s' "$mark" "$label"; fi
+            printf '%s\n' "$UI_RESET"
+        done
+        printf '\n%sUp/Down%s move   ' "$UI_CYAN" "$UI_RESET"
+        if [[ $kind == multi ]]; then printf 'Space toggle   Enter accept'
+        else printf 'Space/Enter select'; fi
+        printf '   q back\n%s%s%s%s' "$UI_AMBER" "$message" "$UI_RESET" "$digits"
+        IFS= read -rsn1 key || return 2
+        case $key in
+            $'\e')
+                IFS= read -rsn1 -t 0.3 seq || continue
+                [[ $seq == '[' || $seq == O ]] || continue
+                IFS= read -rsn1 -t 0.3 seq || continue
+                case $seq in
+                    A) idx=$(((idx+${#rows[@]}-1)%${#rows[@]})) ;;
+                    B) idx=$(((idx+1)%${#rows[@]})) ;;
+                esac
+                digits=''; message='' ;;
+            [0-9]) if (( ${#digits} < 2 )); then digits+=$key; fi ;;
+            q|Q) return 10 ;;
+            ' '|'')
+                if [[ -n $digits ]]; then
+                    number=$((10#$digits)); digits=''
+                    if [[ $kind == home && $number == 0 ]]; then number=${#rows[@]}; fi
+                    if (( number < 1 || number > ${#rows[@]} )); then message='Choose a listed row. '; continue; fi
+                    idx=$((number-1))
+                fi
+                if [[ $kind == multi ]]; then
+                    if [[ $key == ' ' ]]; then marks[idx]=$((1-marks[idx])); message=''; continue; fi
+                    result=''
+                    for checked in "${!rows[@]}"; do
+                        (( marks[checked] )) || continue
+                        result+=${result:+,}${rows[checked]%%|*}
+                    done
+                    if [[ -z $result ]]; then message='Select at least one control. '; continue; fi
+                    PICKED=$result
+                else PICKED=$((idx+1)); fi
+                printf '\n'; return 0 ;;
         esac
-        if [[ ! -v NO_COLOR ]]; then
-            accent=$'\e[1;36m'; gold=$'\e[1;33m'; bold=$'\e[1m'; reset=$'\e[0m'
-        fi
-    fi
-    printf '\n%sAUREUM%s  %sCIS Hardening%s  v%s\n' "$accent" "$reset" "$bold" "$reset" "$VERSION"
-    printf '%s%s%s\n' "$accent" "$rule" "$reset"
-    printf '%s%s  Review & plan%s\n' "$accent" "$review" "$reset"
-    printf '   1  Audit this host\n   2  Preview a hardening plan\n'
-    printf '\n%s%s  Configure & maintain%s\n' "$gold" "$maintain" "$reset"
-    printf '   3  Apply host controls\n   4  Configure SSH, MFA or firewall\n'
-    printf '   5  Review or apply password aging\n   6  Install security tools\n'
-    printf '   7  Upgrade packages\n   8  Initialize an AIDE baseline\n'
-    printf '\n%s%s  Recovery & access%s\n' "$accent" "$recover" "$reset"
-    printf '   9  Restore a recorded run\n  10  Confirm a new SSH session\n'
-    printf '\n%s  11  Help     0  Exit%s\n\n' "$bold" "$reset"
+    done
 }
 
+MENU_ROWS=(
+    'Audit this host|Inspect current settings'
+    'Preview hardening plan|Read-only inspection'
+    'Apply host controls|Change selected settings'
+    'Configure access|SSH, MFA or firewall'
+    'Password aging|Named local accounts'
+    'Install security tools|Preview packages first'
+    'Upgrade packages|Preview upgrades first'
+    'Initialize AIDE|Create integrity baseline'
+    'Restore a run|Recover tracked settings'
+    'Confirm SSH access|Use a second session'
+    'Help|Commands and exit codes'
+    'Exit|Close menu'
+)
+
+render_menu() {
+    local i n row
+    printf '\nAUREUM CIS HARDENING\n  #  %-29s | %s\n' OPERATION DETAILS
+    for i in "${!MENU_ROWS[@]}"; do
+        n=$(((i+1)%${#MENU_ROWS[@]})); row=${MENU_ROWS[i]}
+        printf '%3d  %-29s | %s\n' "$n" "${row%%|*}" "${row#*|}"
+    done
+}
 # Interactive menu builds the same validated arguments as the non-interactive CLI.
 interactive_menu() {
     local choice role controls access admin source users mode run_id confirm
     MENU_ARGS=()
     while :; do
-        render_menu
-        read -r -p 'Choice: ' choice || return 2
+        if [[ -t 0 ]] && terminal_style; then
+            pick_rows 'OPERATIONS' home '' "${MENU_ROWS[@]}" || return $?
+            choice=$((PICKED % ${#MENU_ROWS[@]}))
+        else
+            render_menu
+            read -r -p 'Choice: ' choice || return 2
+        fi
+        if [[ $choice =~ ^([1-9]|10|11)$ ]]; then
+            local row=${MENU_ROWS[choice-1]}
+            printf '\n  %-29s | %s\n\n' "${row%%|*}" "${row#*|}"
+        fi
         case $choice in
             1) MENU_ARGS=(--audit); return 0 ;;
             2|3)
-                read -r -p 'Host role [server/router] (server): ' role || return 2
-                printf '%s\n' 'Available controls: sysctl, permissions, auditd, fail2ban, pwquality, updates, clamav, aide.'
-                read -r -p 'Comma-separated controls (sysctl,permissions): ' controls || return 2
-                role=${role:-server}
-                controls=${controls:-sysctl,permissions}
+                if [[ -t 0 ]] && terminal_style; then
+                    pick_rows 'HOST ROLE' single '' 'server|Endpoint or application host' 'router|Forwards network traffic' || { [[ $? == 10 ]] && continue; return 2; }
+                    if [[ $PICKED == 1 ]]; then role=server; else role=router; fi
+                    pick_rows 'HOST CONTROLS' multi sysctl,permissions \
+                        'sysctl|Kernel and network settings' 'permissions|File ownership and modes' \
+                        'auditd|System audit rules' 'fail2ban|SSH jail' 'pwquality|Password quality' \
+                        'updates|Security update schedule' 'clamav|Malware scanning' 'aide|File integrity checks' || { [[ $? == 10 ]] && continue; return 2; }
+                    controls=$PICKED
+                else
+                    read -r -p 'Host role [server/router] (server): ' role || return 2
+                    printf '%s\n' 'Available controls: sysctl, permissions, auditd, fail2ban, pwquality, updates, clamav, aide.'
+                    read -r -p 'Comma-separated controls (sysctl,permissions): ' controls || return 2
+                    role=${role:-server}
+                    controls=${controls:-sysctl,permissions}
+                fi
                 if [[ $choice == 2 ]]; then
                     MENU_ARGS=(--dry-run --role "$role" --controls "$controls")
                 else
@@ -1254,7 +1404,11 @@ interactive_menu() {
                 fi
                 return 0 ;;
             4)
-                read -r -p 'Access change [ssh/mfa/firewall]: ' access || return 2
+                if [[ -t 0 ]] && terminal_style; then
+                    pick_rows 'ACCESS POLICY' single '' 'ssh|Key-only access' 'mfa|Enrolled SSH users' 'firewall|Allow management source' || { [[ $? == 10 ]] && continue; return 2; }
+                    local options=(ssh mfa firewall)
+                    access=${options[PICKED-1]}
+                else read -r -p 'Access change [ssh/mfa/firewall]: ' access || return 2; fi
                 read -r -p 'Non-root sudo administrator: ' admin || return 2
                 MENU_ARGS=(--apply --access "$access" --admin "$admin")
                 if [[ $access == firewall ]]; then
@@ -1266,7 +1420,11 @@ interactive_menu() {
                 [[ $confirm == APPLY ]] || continue
                 return 0 ;;
             5)
-                read -r -p 'Mode [dry-run/apply] (dry-run): ' mode || return 2
+                if [[ -t 0 ]] && terminal_style; then
+                    pick_rows 'PASSWORD AGING' single '' 'dry-run|Preview account changes' 'apply|Change maximum age' || { [[ $? == 10 ]] && continue; return 2; }
+                    local options=(dry-run apply)
+                    mode=${options[PICKED-1]}
+                else read -r -p 'Mode [dry-run/apply] (dry-run): ' mode || return 2; fi
                 read -r -p 'Local human accounts, comma separated: ' users || return 2
                 mode=${mode:-dry-run}
                 case $mode in dry-run|apply) ;; *) say 'Choose dry-run or apply.'; continue ;; esac
@@ -1306,7 +1464,8 @@ interactive_menu() {
 
 main() {
     PATH=/usr/sbin:/usr/bin:/sbin:/bin
-    local menu_locale=${LC_ALL:-${LC_CTYPE:-${LANG:-C}}}
+    local menu_locale=${menu_locale:-${LC_ALL:-${LC_CTYPE:-${LANG:-C}}}}
+    palette
     export PATH LC_ALL=C
     unset CDPATH
     set -o pipefail
@@ -1328,10 +1487,10 @@ main() {
             # Each operation gets fresh counters, traps and transaction state.
             ( INTERACTIVE=0; main "${MENU_ARGS[@]}" ) || result=$?
             case $result in
-                0) say 'Operation complete.' ;;
-                3) say 'Review the findings above.' ;;
+                0) result_row DONE 'Operation complete.' ;;
+                3) result_row REVIEW 'See findings above.' ;;
                 130|143) return "$result" ;;
-                *) say "Operation stopped (exit $result). See the message above." ;;
+                *) result_row ERROR "Operation stopped (exit $result). See detail above." ;;
             esac
             read -r -p 'Press Enter to return to the menu: ' || return 0
         done
@@ -1381,7 +1540,9 @@ $legacy"
                 rm -f -- "$RUN/in-progress" || return 1 ;;
         esac
     fi
-    say "RESULT  failures=$FAILURES review=$FINDINGS"
+    if terminal_style; then
+        printf '\n%s  RUN SUMMARY%s\n  %-12s | %-8s | %s\n  %-12s | %-8s | %s\n' "$UI_CYAN" "$UI_RESET" MODE REVIEWS ERRORS "$MODE" "$FINDINGS" "$FAILURES"
+    else say "RESULT  failures=$FAILURES review=$FINDINGS"; fi
     (( FAILURES == 0 )) || return 1
     (( FINDINGS == 0 )) || return 3
     return 0

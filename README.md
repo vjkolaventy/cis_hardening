@@ -94,9 +94,9 @@ AIDE initialization creates an integrity baseline. Run it only after establishin
 
 ## Terminal menu
 
-Run `sudo ./cis_hardening.sh` in a terminal to open the menu. Choose **1** to audit, **2** to preview a plan, or **0** to exit. After an operation, press Enter to return to the menu. Changes use the same validation and confirmation steps as before.
+Run `sudo ./cis_hardening.sh` in a terminal to open the menu. Use Up/Down to move and Space or Enter to select a row. In the host controls checklist, Space toggles individual controls and Enter accepts the checked set. Press `q` to go back. Numeric choices followed by Enter also work on the main menu. After a run, press Enter to return. Changes use the same validation and confirmation steps as before.
 
-Menu headings use color on supported terminals and icons in UTF-8 locales. Set `NO_COLOR=1` for plain colors or use `--no-animation` to disable the spinner.
+Results pair a symbol and a status label with the details. Green PASS identifies successful checks, orange REVIEW calls for inspection, red DRIFT identifies a confirmed configuration difference, and red ERROR marks an operation failure. DRIFT and REVIEW both count toward the review total. Set `NO_COLOR=1` for plain colors or use `--no-animation` to disable the spinner.
 
 An explicit operation such as `--audit` runs directly and returns its exit status. With no arguments and redirected input or output, the script runs a read-only audit. `--interactive` explicitly requires a terminal.
 

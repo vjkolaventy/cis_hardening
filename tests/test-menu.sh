@@ -32,13 +32,19 @@ interactive_menu <<< $'9\n20261211T010101Z-abcdef12\nRESTORE\n' >/dev/null
 printf '%s\n' 'ok - interactive menu choices and cancellation'
 
 # Exercise the real entry point with a pseudo-terminal and bounded runtime.
-session=$(printf '2\ninvalid\n\n\n0\n' | TERM=xterm LANG=C.UTF-8 timeout 15 \
-    script -qec './cis_hardening.sh' /dev/null)
-[[ $session == *'◎  Review & plan'* && $session == *$'\e[1;36m'* ]]
-[[ $session == *'Invalid role'* && $session == *'Press Enter to return'* ]]
-[[ $session != *'CHECK   sysctl'* ]]
+# Down opens Preview; select router, untick sysctl and add auditd.
+session=$(printf '\033[B\n\033[B\n \033[B\033[B \n\nq' | TERM=xterm LANG=C.UTF-8 timeout 35 \
+    script -qec './cis_hardening.sh --no-animation' /dev/null)
+[[ $session == *'role=router controls=permissions,auditd'* ]]
+[[ $session == *'RUN SUMMARY'* && $session == *'Press Enter to return'* ]]
+[[ $session == *$'\e[1;36m'* && $session == *'▲ REVIEW'* ]]
 
-session=$(printf '0\n' | TERM=dumb LANG=C NO_COLOR=1 timeout 15 \
+# Up wraps from the first row to Exit; Space selects it.
+session=$(printf '\033[A ' | TERM=xterm NO_COLOR=1 timeout 10 \
     script -qec './cis_hardening.sh' /dev/null)
-[[ $session == *'Review & plan'* && $session != *$'\e'* && $session != *'◎'* ]]
-printf '%s\n' 'ok - default terminal launch, styling and return to menu'
+[[ $session == *OPERATIONS* && $session != *$'\e[1;36m'* && $session != *'RUN SUMMARY'* ]]
+
+session=$(printf '0\n' | TERM=dumb LANG=C NO_COLOR=1 timeout 10 \
+    script -qec './cis_hardening.sh' /dev/null)
+[[ $session == *OPERATION* && $session != *$'\e'* ]]
+printf '%s\n' 'ok - keyboard navigation, multi-select, audit table and plain terminal'
