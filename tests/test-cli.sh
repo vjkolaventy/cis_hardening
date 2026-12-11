@@ -92,6 +92,62 @@ check 'plain redirected spinner' 0 "${unprivileged[@]}" "$image" bash -c "$anima
 check 'terminal opt-out' 0 --tty --env NO_COLOR=1 "${unprivileged[@]}" "$image" bash -c "$animate"
 [[ ! -s $out ]] || { echo 'Spinner output with NO_COLOR' >&2; exit 1; }
 
+# Drive the same Docker command an operator would run, with a real terminal at
+# both ends. Wait for each redraw before pressing the next key.
+python3 - "${options[@]}" "${unprivileged[@]}" "$image" <<'PY'
+import os
+import pty
+import select
+import subprocess
+import sys
+import time
+
+def session(env, steps):
+    master, slave = pty.openpty()
+    cmd = ["docker", "run", "-it", *sys.argv[1:-1], *env, sys.argv[-1],
+           "bash", "/src/cis_hardening.sh", "--no-animation"]
+    child = subprocess.Popen(cmd, stdin=slave, stdout=slave, stderr=slave)
+    os.close(slave)
+    pending = b""
+    transcript = bytearray()
+    try:
+        for marker, keys in steps:
+            deadline = time.monotonic() + 20
+            while marker not in pending:
+                left = deadline - time.monotonic()
+                if left <= 0 or not select.select([master], [], [], left)[0]:
+                    raise AssertionError(f"waiting for {marker!r}: {bytes(transcript[-1600:])!r}")
+                chunk = os.read(master, 8192)
+                if not chunk:
+                    raise AssertionError(f"session ended before {marker!r}")
+                pending += chunk
+                transcript.extend(chunk)
+            pending = pending.split(marker, 1)[1]
+            os.write(master, keys)
+        assert child.wait(timeout=10) == 0
+        return bytes(transcript)
+    finally:
+        child.kill()
+        child.wait()
+        os.close(master)
+
+nav = b"q back"
+screen = session(["--env", "LANG=C.UTF-8"], [
+    (nav, b"\x1b[B"), (nav, b"\r"),        # Preview
+    (nav, b"\x1b[B"), (nav, b"\r"),        # Router
+    (nav, b" "), (nav, b"\x1b[B"),         # Remove sysctl
+    (nav, b"\x1b[B"), (nav, b" "),         # Add auditd
+    (nav, b"\r"), (b"Press Enter to return", b"\r"), (nav, b"q")
+])
+assert b"role=router controls=permissions,auditd" in screen
+assert b"RUN SUMMARY" in screen and b"\x1b[1;36m" in screen
+assert "▲ REVIEW".encode() in screen
+
+plain = session(["--env", "NO_COLOR=1"], [(nav, b"\x1b[A"), (nav, b" ")])
+assert b"OPERATIONS" in plain and b"\x1b[1;36m" not in plain
+print("ok - arrow navigation, checklist changes, audit results and Space to exit")
+PY
+
 check 'interactive menu argument and cancellation fixtures' 0 \
     "${unprivileged[@]}" "$image" bash /src/tests/test-menu.sh
 cat "$out"
