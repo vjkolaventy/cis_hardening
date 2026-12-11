@@ -41,6 +41,7 @@ F_AUDIT_RULES_DIR=/etc/audit/rules.d
 F_LIMITS=/etc/security/limits.d/60-cis-hardening.conf
 F_PROFILE_UMASK=/etc/profile.d/60-cis-umask.sh
 F_PROFILE_TMOUT=/etc/profile.d/60-cis-tmout.sh
+F_PROFILE_2FA=/etc/profile.d/99-cis-2fa-setup.sh # sorts last: quitting it skips nothing else
 
 # ---- runtime options (CLI / settings) ----
 MODE=""            # tui | audit | dry-run | apply | restore | list | list-runs
@@ -2006,24 +2007,93 @@ apply_x_autoupd() {
 APT::Periodic::Unattended-Upgrade "1";' 0644
 }
 FIX[autoupd]="Installs unattended-upgrades and enables daily security updates."
+# What users see at SSH login until they have set up 2FA (POSIX sh: it is sourced by every login shell).
+TWOFA_PROFILE='# Managed by Aureum CIS Hardening v2 — https://github.com/vjkolaventy/cis_hardening
+# Offers two-factor (2FA) setup at every SSH login until the user has done it.
+# It can be skipped; it only runs for interactive SSH logins.
+_cis_2fa_setup() {
+    case $- in *i*) ;; *) return 0 ;; esac
+    [ -n "${SSH_CONNECTION:-}" ] || return 0
+    [ -t 0 ] && [ -t 1 ] || return 0
+    [ -e "$HOME/.google_authenticator" ] && return 0
+    command -v google-authenticator >/dev/null 2>&1 || return 0
+    grep -qs "^[[:space:]]*auth.*pam_google_authenticator" /etc/pam.d/sshd || return 0
+    printf "\n  \033[1;33mTwo-factor authentication (2FA) is not set up for your account.\033[0m\n"
+    printf "  It adds a 6-digit code from an authenticator app on your phone\n"
+    printf "  (Google Authenticator, Aegis, Authy, 1Password ...) to your SSH password login.\n\n"
+    printf "  Set it up now? [Y/n] "
+    _cis_2fa_ans=""
+    trap "_cis_2fa_ans=n" INT
+    read -r _cis_2fa_ans || _cis_2fa_ans=${_cis_2fa_ans:-n}
+    case $_cis_2fa_ans in
+        [Nn]*) ;;
+        *)
+            printf "\n  Scan the QR code with your app, then type the code it shows to confirm.\n"
+            printf "  Write down the emergency codes: each one works once if you lose your phone.\n\n"
+            google-authenticator -t -d -f -r 3 -R 30 -w 3
+            ;;
+    esac
+    trap - INT
+    if [ -e "$HOME/.google_authenticator" ]; then
+        printf "\n  \033[1;32m2FA is on.\033[0m From now on your SSH password login asks for a verification code.\n\n"
+    else
+        printf "\n  2FA was not set up. You will be asked again at your next login.\n"
+        printf "  To do it any time, run:  google-authenticator -t -d -f -r 3 -R 30 -w 3\n\n"
+    fi
+}
+_cis_2fa_setup
+unset -f _cis_2fa_setup
+unset _cis_2fa_ans'
 audit_x_totp() {
+    [[ $SSHD_STATE == ok ]] || { DETAIL="sshd not available"; return 3; }
     pkg_installed libpam-google-authenticator || { DETAIL="not installed"; return 1; }
     grep -Eqs '^\s*auth\s+.*pam_google_authenticator\.so' /etc/pam.d/sshd || { DETAIL="not in /etc/pam.d/sshd"; return 1; }
-    [[ ${SSHD[kbdinteractiveauthentication]:-no} == yes ]] || { DETAIL="KbdInteractiveAuthentication off"; return 1; }
-    DETAIL="TOTP available (users opt in with google-authenticator)"
+    [[ ${SSHD[usepam]:-no} == yes ]] || { DETAIL="UsePAM is off"; return 1; }
+    [[ ${SSHD[kbdinteractiveauthentication]:-no} == yes ]] || { DETAIL="KbdInteractiveAuthentication is off, so no code is asked"; return 1; }
+    [[ -f $F_PROFILE_2FA ]] || { DETAIL="installed, but users are not asked to set it up at login"; return 1; }
+    local u uid h all=0 done_n=0
+    while IFS=: read -r u uid h; do
+        ((all++))
+        [[ -e $h/.google_authenticator ]] && ((done_n++))
+    done < <(interactive_users)
+    DETAIL="on · $done_n of $all login accounts have set it up; the others are asked at each SSH login"
     return 0
 }
 apply_x_totp() {
-    apt_install libpam-google-authenticator || return 1
-    if ! grep -Eqs 'pam_google_authenticator\.so' /etc/pam.d/sshd; then
-        write_file /etc/pam.d/sshd "$(awk '{print} /^@include common-auth/ && !d {print "auth required pam_google_authenticator.so nullok   # cis-hardening"; d=1}' /etc/pam.d/sshd)"
+    local pam=/etc/pam.d/sshd cur new i
+    [[ $SSHD_STATE == absent ]] && { note "  ✘ openssh-server is not installed"; return 1; }
+    # Password + code makes no sense when SSH passwords are off, and turning on
+    # keyboard-interactive logins would quietly bring password logins back.
+    if [[ ${SSHD[passwordauthentication]:-yes} == no ]]; then
+        note "  ✘ SSH is key-only (password logins are off), so password + code 2FA does not apply here"
+        return 1
     fi
-    apply_sshd "kbdinteractiveauthentication|eq|yes|KbdInteractiveAuthentication yes"
+    for ((i = 0; i < NCTL; i++)); do
+        if [[ ${C_ARGS[i]} == ssh_nopass && ${C_SEL[i]} == 1 ]]; then
+            note "  ✘ 'SSH key-only logins' (${C_ID[i]}) is selected too: choose one — 2FA here is for password logins"
+            return 1
+        fi
+    done
+    [[ -f $pam ]] || { note "  ✘ $pam not found"; return 1; }
+    apt_install libpam-google-authenticator || return 1
+    cur=$(<"$(planned_src "$pam")")
+    if ! grep -Eq 'pam_google_authenticator\.so' <<<"$cur"; then
+        new=$(awk '{print} /^@include[[:space:]]+common-auth/ && !d {print "auth required pam_google_authenticator.so nullok   # cis-hardening: 2FA code after the password"; d=1}' <<<"$cur")
+        grep -q 'pam_google_authenticator' <<<"$new" ||
+            new="auth required pam_google_authenticator.so nullok   # cis-hardening: 2FA code"$'\n'"$cur"
+        write_file "$pam" "$new" || return 1
+    fi
+    apply_sshd "usepam|eq|yes|UsePAM yes;kbdinteractiveauthentication|eq|yes|KbdInteractiveAuthentication yes" || return 1
+    write_file "$F_PROFILE_2FA" "$TWOFA_PROFILE" 0644
 }
-FIX[totp]="Adds pam_google_authenticator (nullok, so users opt in by running google-authenticator) and enables keyboard-interactive SSH."
+FIX[totp]="Installs libpam-google-authenticator, adds it to /etc/pam.d/sshd after the password step ('nullok', so people who have not set it up can still log in), turns on keyboard-interactive SSH, and installs $F_PROFILE_2FA, which offers the setup at each SSH login until it is done."
 audit_x_ssh_nopass() {
     [[ $SSHD_STATE == ok ]] || { DETAIL="sshd not available"; return 3; }
-    [[ ${SSHD[passwordauthentication]:-} == no ]] && { DETAIL="key-only logins"; return 0; }
+    if [[ ${SSHD[passwordauthentication]:-} == no ]]; then
+        [[ ${SSHD[kbdinteractiveauthentication]:-no} == no ]] && { DETAIL="key-only logins"; return 0; }
+        DETAIL="passwords still accepted through keyboard-interactive logins"
+        return 1
+    fi
     DETAIL="password logins allowed"
     return 1
 }
@@ -2034,9 +2104,9 @@ apply_x_ssh_nopass() {
         note "  ✘ refusing: ${ADMIN_USER:-the admin account} has no ~/.ssh/authorized_keys — you would be locked out"
         return 1
     fi
-    apply_sshd "passwordauthentication|eq|no|PasswordAuthentication no"
+    apply_sshd "passwordauthentication|eq|no|PasswordAuthentication no;kbdinteractiveauthentication|eq|no|KbdInteractiveAuthentication no"
 }
-FIX[ssh_nopass]="Sets PasswordAuthentication no — only after confirming your admin account has an authorized SSH key."
+FIX[ssh_nopass]="Sets PasswordAuthentication no and KbdInteractiveAuthentication no — only after confirming your admin account has an authorized SSH key. This also switches off password + code 2FA."
 audit_x_lock_root() {
     [[ $(passwd -S root 2>/dev/null | awk '{print $2}') == L ]] && { DETAIL="locked"; return 0; }
     DETAIL="root password usable"
@@ -2062,6 +2132,7 @@ FIX[ipv6_off]="Disables IPv6 via sysctl and tells UFW not to manage IPv6 rules."
 #  Control registry
 #  reg ID SECTION LEVEL PROFILES KIND ARGS "TITLE" "RISK" "DESCRIPTION"
 #    LEVEL    1 | 2 | S1W2 (L1 on servers, L2 on workstations) | S2W1
+#             E = optional extra shown inside a CIS section (never counted, never pre-selected)
 #    PROFILES SW | S | W
 #    RISK     empty, or a short warning shown in amber (risky controls are never
 #             pre-selected when the feature is detected in use)
@@ -2220,6 +2291,7 @@ reg 5.1.19 5 1 SW sshd "permitemptypasswords|eq|no|PermitEmptyPasswords no" "SSH
 reg 5.1.20 5 1 SW sshd "permitrootlogin|eq|no|PermitRootLogin no" "SSH root login disabled" "root can no longer SSH in" "$SSHTXT Admins log in with their own account and use sudo, leaving an audit trail."
 reg 5.1.21 5 1 SW sshd "permituserenvironment|eq|no|PermitUserEnvironment no" "SSH user environment disabled" "" "$SSHTXT Users could otherwise set LD_PRELOAD-style variables for sshd."
 reg 5.1.22 5 1 SW sshd "usepam|eq|yes|UsePAM yes" "SSH uses PAM" "" "$SSHTXT Required for faillock, account expiry and 2FA."
+reg 5.1.2FA 5 E SW fn totp "SSH 2FA with authenticator app" "Changes SSH logins; not for key-only SSH" "Optional extra, not a CIS control. After you apply it, every user who logs in over SSH is offered 2FA setup (a QR code for an authenticator app, plus backup codes). They may skip it, and are asked again at each login until it is done. Once set up, their SSH password logins need the password and a 6-digit code. Logins with an SSH key are not asked for a code."
 reg 5.2.1 5 1 SW pkg_present "sudo" "sudo installed" "" "sudo gives administrators audited, per-command root access."
 reg 5.2.2 5 1 SW fn sudo_pty "sudo commands use a pseudo-terminal" "" "Stops a program run with sudo from injecting keystrokes into your terminal after it exits."
 reg 5.2.3 5 1 SW fn sudo_log "sudo log file configured" "" "A dedicated log of every sudo command."
@@ -2329,24 +2401,24 @@ reg X.4 X 1 SW fn clamav "ClamAV antivirus" "Uses ~1 GB RAM for signatures" "Ins
 phase 9
 reg X.5 X 1 SW fn chkrootkit "Daily rootkit scan (chkrootkit)" "" "Scans for known rootkits every day and mails the result."
 reg X.6 X 1 SW pkg_present "lynis" "Lynis security auditor installed" "" "Run 'sudo lynis audit system' for a second opinion and a hardening index."
-reg X.7 X 1 SW fn totp "Google Authenticator 2FA for SSH (opt-in)" "Changes SSH login prompts" "Users who run 'google-authenticator' get a TOTP prompt at SSH login; others are unaffected (nullok)."
-reg X.8 X 1 SW fn ssh_nopass "SSH key-only logins" "Lockout risk without a working key" "Disables SSH password logins. Refuses to run unless your admin account has an authorized key."
-reg X.9 X 1 SW fn lock_root "Lock root password" "" "Root can then only be reached through sudo by an admin."
-reg X.10 X 1 SW fn ipv6_off "Disable IPv6" "Breaks IPv6 connectivity" "Only if the host does not use IPv6. CIS itself only asks you to decide."
-reg X.11 X 1 SW sysctl "net.ipv4.icmp_echo_ignore_all=1" "Ignore all ping requests" "Breaks monitoring that relies on ping" "Hides the host from simple ping sweeps."
-reg X.12 X 1 SW sysctl "kernel.kptr_restrict=2 kernel.dmesg_restrict=1 kernel.unprivileged_bpf_disabled=1 net.core.bpf_jit_harden=2 kernel.sysrq=0 dev.tty.ldisc_autoload=0 fs.protected_fifos=2 fs.protected_regular=2 fs.protected_symlinks=1 fs.protected_hardlinks=1" "Extra kernel hardening" "" "Hides kernel pointers and logs from users, restricts eBPF and SysRq, and protects files in sticky directories."
-reg X.13 X 1 SW mod "firewire_core firewire_ohci pcspkr floppy joydev" "Disable unused hardware modules" "" "FireWire (DMA attacks), PC speaker, floppy and joystick drivers are not needed on servers."
+reg X.7 X 1 SW fn ssh_nopass "SSH key-only logins" "Lockout risk without a working key" "Disables SSH password logins. Refuses to run unless your admin account has an authorized key."
+reg X.8 X 1 SW fn lock_root "Lock root password" "" "Root can then only be reached through sudo by an admin."
+reg X.9 X 1 SW fn ipv6_off "Disable IPv6" "Breaks IPv6 connectivity" "Only if the host does not use IPv6. CIS itself only asks you to decide."
+reg X.10 X 1 SW sysctl "net.ipv4.icmp_echo_ignore_all=1" "Ignore all ping requests" "Breaks monitoring that relies on ping" "Hides the host from simple ping sweeps."
+reg X.11 X 1 SW sysctl "kernel.kptr_restrict=2 kernel.dmesg_restrict=1 kernel.unprivileged_bpf_disabled=1 net.core.bpf_jit_harden=2 kernel.sysrq=0 dev.tty.ldisc_autoload=0 fs.protected_fifos=2 fs.protected_regular=2 fs.protected_symlinks=1 fs.protected_hardlinks=1" "Extra kernel hardening" "" "Hides kernel pointers and logs from users, restricts eBPF and SysRq, and protects files in sticky directories."
+reg X.12 X 1 SW mod "firewire_core firewire_ohci pcspkr floppy joydev" "Disable unused hardware modules" "" "FireWire (DMA attacks), PC speaker, floppy and joystick drivers are not needed on servers."
 }
 
 # ---- registry helpers ----------------------------------------------------------
+is_extra() { [[ ${C_SEC[$1]} == X || ${C_LVL[$1]} == E ]]; } # beyond CIS: no score, no pre-selection
 lvl_of() { # index → LV (numeric level for the current profile type)
     local l=${C_LVL[$1]}
-    case $l in 1 | 2) LV=$l ;; *) if [[ $PROFILE_TYPE == S ]]; then LV=${l:1:1}; else LV=${l:3:1}; fi ;; esac
+    case $l in 1 | 2) LV=$l ;; E) LV=0 ;; *) if [[ $PROFILE_TYPE == S ]]; then LV=${l:1:1}; else LV=${l:3:1}; fi ;; esac
 }
 in_profile() {
     local i=$1 l=${C_LVL[$1]} lv
     [[ ${C_PROF[i]} == *"$PROFILE_TYPE"* ]] || return 1
-    case $l in 1 | 2) lv=$l ;; *) if [[ $PROFILE_TYPE == S ]]; then lv=${l:1:1}; else lv=${l:3:1}; fi ;; esac
+    case $l in 1 | 2) lv=$l ;; E) return 0 ;; *) if [[ $PROFILE_TYPE == S ]]; then lv=${l:1:1}; else lv=${l:3:1}; fi ;; esac
     ((lv <= PROFILE_LVL))
 }
 selectable() {
@@ -2404,7 +2476,7 @@ compute_score() {
     local i
     CNT_PASS=0 CNT_FAIL=0 CNT_MAN=0 CNT_NA=0 CNT_PEND=0
     for ((i = 0; i < NCTL; i++)); do
-        [[ ${C_SEC[i]} == X ]] && continue
+        is_extra "$i" && continue
         in_profile "$i" || continue
         case ${C_STATUS[i]} in
             pass) ((CNT_PASS++)) ;; fail) ((CNT_FAIL++)) ;; manual) ((CNT_MAN++)) ;; na) ((CNT_NA++)) ;; pend) ((CNT_PEND++)) ;;
@@ -2420,7 +2492,7 @@ default_select() {
         C_SEL[i]=0
         [[ ${C_STATUS[i]} == fail ]] || continue
         selectable "$i" || continue
-        if [[ ${C_SEC[i]} == X ]]; then
+        if is_extra "$i"; then
             [[ ${C_ID[i]} == X.1 ]] && C_SEL[i]=1 # undoing risky v1 settings is always proposed
             continue
         fi
@@ -2437,7 +2509,7 @@ select_from_arg() { # CONTROLS_ARG → C_SEL
         all)
             for ((i = 0; i < NCTL; i++)); do
                 C_SEL[i]=0
-                [[ ${C_SEC[i]} != X && ${C_STATUS[i]} == fail ]] && in_profile "$i" && selectable "$i" && C_SEL[i]=1
+                ! is_extra "$i" && [[ ${C_STATUS[i]} == fail ]] && in_profile "$i" && selectable "$i" && C_SEL[i]=1
             done
             return ;;
     esac
@@ -2445,7 +2517,8 @@ select_from_arg() { # CONTROLS_ARG → C_SEL
     for ((i = 0; i < NCTL; i++)); do
         C_SEL[i]=0
         for tok in "${_toks[@]}"; do
-            if [[ ${C_ID[i]} == "$tok" || ${C_ID[i]} == "$tok".* ]]; then
+            # a section number selects its CIS controls; an extra inside a CIS section needs its exact ID
+            if [[ ${C_ID[i]} == "$tok" ]] || { [[ ${C_ID[i]} == "$tok".* ]] && { [[ ${C_SEC[i]} == X ]] || ! is_extra "$i"; }; }; then
                 [[ ${C_STATUS[i]} != pass ]] && selectable "$i" && C_SEL[i]=1
             fi
         done
@@ -2552,7 +2625,7 @@ print_audit_report() {
     text_header "read-only audit"
     for ((i = 0; i < NCTL; i++)); do
         s=${C_SEC[i]}
-        [[ $s == X ]] || in_profile "$i" || continue
+        is_extra "$i" || in_profile "$i" || continue
         if [[ $s != "$cur" ]]; then
             cur=$s
             say ""
@@ -2561,7 +2634,7 @@ print_audit_report() {
         status_badge "${C_STATUS[i]}"
         lvl_of "$i"
         lv="L$LV"
-        [[ $s == X ]] && lv="--"
+        is_extra "$i" && lv="+ "
         fit "${C_TITLE[i]}" 56
         printf '  %s  %-10s %s %s%s%s\n' "$SB" "${C_ID[i]}" "$FIT" "$GRY" "$lv" "$R"
         [[ ${C_STATUS[i]} != pass && -n ${C_DETAIL[i]} ]] && printf '             %s↳ %.110s%s\n' "$GRY" "${C_DETAIL[i]}" "$R"
@@ -2882,7 +2955,7 @@ rebuild_rows() {
         ((S_OPEN[$k])) || continue
         for ((i = 0; i < NCTL; i++)); do
             [[ ${C_SEC[i]} == "$k" ]] || continue
-            ((SHOW_ALL)) || [[ $k == X ]] || in_profile "$i" || continue
+            ((SHOW_ALL)) || is_extra "$i" || in_profile "$i" || continue
             ROWS+=("C:$i")
         done
     done
@@ -2908,7 +2981,10 @@ section_stats() {
     for ((i = 0; i < NCTL; i++)); do
         s=${C_SEC[i]}
         ((C_SEL[i])) && ((SS_SEL[$s]++))
-        [[ $s == X ]] || in_profile "$i" || continue
+        if [[ $s != X ]]; then
+            is_extra "$i" && continue # an extra inside a CIS section is not part of its tally
+            in_profile "$i" || continue
+        fi
         case ${C_STATUS[i]} in
             pass | pend) ((SS_P[$s]++)); ((SS_T[$s]++)) ;;
             fail) ((SS_F[$s]++)); ((SS_T[$s]++)) ;;
@@ -2940,7 +3016,7 @@ tree_line() { # row-index → TL (exactly LIW visible chars)
     i=${e#C:}
     col=${S_COLOR[${C_SEC[i]}]}
     local box glyph lvl lvlc=245 title tc=$P_TXT risk=" " inprof=1
-    [[ ${C_SEC[i]} == X ]] || in_profile "$i" || inprof=0
+    is_extra "$i" || in_profile "$i" || inprof=0
     if selectable "$i"; then
         if ((C_SEL[i])); then box="${E}0;38;5;${P_DIM};48;5;${rb}m[${E}0;1;38;5;${col};48;5;${rb}m■${E}0;38;5;${P_DIM};48;5;${rb}m]"
         else box="${E}0;38;5;${P_DIM};48;5;${rb}m[ ]"; fi
@@ -2950,7 +3026,7 @@ tree_line() { # row-index → TL (exactly LIW visible chars)
     status_glyph "${C_STATUS[i]}"
     lvl_of "$i"
     lvl="L$LV"
-    [[ ${C_SEC[i]} == X ]] && lvl="+ "
+    is_extra "$i" && lvl="+ "
     ((inprof)) || { tc=242 lvlc=215; }
     [[ -n ${C_RISK[i]} ]] && risk="${E}0;38;5;215;48;5;${rb}m⚠"
     fit "${C_ID[i]}" 9
@@ -2993,8 +3069,9 @@ build_right() {
     rp_line "" "$P_TXT"
     wrap "◆ ${C_TITLE[i]}" $((RIW - 2))
     for l in "${WRAP[@]}"; do rp_line "$l" "$col" bold; done
-    rp_line "CIS ${C_ID[i]}  ·  ${S_TITLE[${C_SEC[i]}]}" "$P_DIM"
-    [[ ${C_SEC[i]} == X ]] && rp_line "Not part of the CIS benchmark — optional extra" 215
+    if is_extra "$i"; then rp_line "Extra ${C_ID[i]}  ·  ${S_TITLE[${C_SEC[i]}]}" "$P_DIM"
+    else rp_line "CIS ${C_ID[i]}  ·  ${S_TITLE[${C_SEC[i]}]}" "$P_DIM"; fi
+    is_extra "$i" && rp_line "Not part of the CIS benchmark — optional extra" 215
     rp_rule
     case ${C_STATUS[i]} in
         pass) pill PASS 28 ;; fail) pill FAIL 160 ;; manual) pill REVIEW 136 ;; na) pill "N/A" 240 ;; pend) pill "REBOOT" 31 ;; *) pill "?" 240 ;;
@@ -3003,7 +3080,7 @@ build_right() {
     if [[ -n ${C_DETAIL[i]} ]]; then wrap "${C_DETAIL[i]}" $((RIW - 13)); for l in "${WRAP[@]}"; do rp_line "         $l" 250; done; fi
     # level pills
     pills="" plen=0
-    if [[ ${C_SEC[i]} != X ]]; then
+    if ! is_extra "$i"; then
         local lv
         addpill() { pills+="${E}0;1;38;5;${2};48;5;${3}m $1 ${N0} "; plen=$((plen + ${#1} + 3)); }
         case ${C_LVL[i]} in
@@ -3726,7 +3803,7 @@ profile_counts() { # level type → PC_ALL PC_FAIL (CIS checks in that profile /
     local PROFILE_LVL=$1 PROFILE_TYPE=$2 i # in_profile reads these
     PC_ALL=0 PC_FAIL=0
     for ((i = 0; i < NCTL; i++)); do
-        [[ ${C_SEC[i]} == X ]] && continue
+        is_extra "$i" && continue
         in_profile "$i" || continue
         ((PC_ALL++))
         [[ ${C_STATUS[i]} == fail ]] && ((PC_FAIL++))
@@ -3913,7 +3990,7 @@ action_search() {
     for ((i = 0; i < NCTL; i++)); do
         if [[ ${C_ID[i],,} == "$q"* || ${C_TITLE[i],,} == *"$q"* ]]; then
             S_OPEN[${C_SEC[i]}]=1
-            in_profile "$i" || [[ ${C_SEC[i]} == X ]] || SHOW_ALL=1
+            in_profile "$i" || is_extra "$i" || SHOW_ALL=1
             rebuild_rows
             for k in "${!ROWS[@]}"; do [[ ${ROWS[k]} == "C:$i" ]] && CUR=$k; done
             clamp_cursor
@@ -3944,12 +4021,12 @@ toggle_row() {
     if [[ $e == S:* ]]; then
         k=${e#S:}
         for ((i = 0; i < NCTL; i++)); do
-            [[ ${C_SEC[i]} == "$k" && ${C_STATUS[i]} == fail && ${C_SEL[i]} == 0 ]] && selectable "$i" && { [[ $k == X ]] || in_profile "$i"; } && any=1
+            [[ ${C_SEC[i]} == "$k" && ${C_STATUS[i]} == fail && ${C_SEL[i]} == 0 ]] && selectable "$i" && { [[ $k == X ]] || { ! is_extra "$i" && in_profile "$i"; }; } && any=1
         done
         for ((i = 0; i < NCTL; i++)); do
             [[ ${C_SEC[i]} == "$k" ]] || continue
             if ((any)); then
-                [[ ${C_STATUS[i]} == fail ]] && selectable "$i" && { [[ $k == X ]] || in_profile "$i"; } && C_SEL[i]=1
+                [[ ${C_STATUS[i]} == fail ]] && selectable "$i" && { [[ $k == X ]] || { ! is_extra "$i" && in_profile "$i"; }; } && C_SEL[i]=1
             else C_SEL[i]=0; fi
         done
         ((any)) && flash "Selected all failing controls in section $k" || flash "Cleared section $k"
@@ -4015,7 +4092,7 @@ tui_main() {
             s) action_settings ;;
             /) action_search ;;
             l) SHOW_ALL=$((1 - SHOW_ALL)); rebuild_rows; ((SHOW_ALL)) && flash "Showing all levels (dimmed = outside profile)" || flash "Showing your profile only" ;;
-            A) for ((i = 0; i < NCTL; i++)); do [[ ${C_SEC[i]} != X && ${C_STATUS[i]} == fail ]] && in_profile "$i" && selectable "$i" && C_SEL[i]=1; done; flash "Selected every failing control in the profile" ;;
+            A) for ((i = 0; i < NCTL; i++)); do ! is_extra "$i" && [[ ${C_STATUS[i]} == fail ]] && in_profile "$i" && selectable "$i" && C_SEL[i]=1; done; flash "Selected every failing control in the profile" ;;
             N) for ((i = 0; i < NCTL; i++)); do C_SEL[i]=0; done; flash "Selection cleared" ;;
             h | '?' | F1) help_file ;;
             q | ESC)

@@ -91,10 +91,21 @@ Unattended example: `sudo ./cis_hardening.sh --apply --yes --profile l1-server -
 | **2 Services** (37) | unneeded servers and clients, single time-sync daemon, cron permissions and allow-lists |
 | **3 Network** (17) | wireless/Bluetooth, DCCP/TIPC/RDS/SCTP, all CIS network sysctls |
 | **4 Host Firewall** (6) | UFW installed, active, loopback rules, default deny, open-port review |
-| **5 Access Control** (60) | 22 sshd settings (strong ciphers/MACs/KEX detected per OpenSSH version), sudo (`use_pty`, log, timeout), su restriction, pam_faillock, pwquality, pwhistory, `nullok`, yescrypt, login.defs, root and system accounts, TMOUT, umask |
+| **5 Access Control** (60 + 2FA) | 22 sshd settings (strong ciphers/MACs/KEX detected per OpenSSH version), sudo (`use_pty`, log, timeout), su restriction, pam_faillock, pwquality, pwhistory, `nullok`, yescrypt, login.defs, root and system accounts, TMOUT, umask |
 | **6 Logging & Auditing** (34) | journald, log permissions, auditd with the full CIS rule set (per-CPU syscall filtering, immutable mode), AIDE with audit-tool protection |
 | **7 System Maintenance** (16) | account database permissions, world-writable/unowned/SUID review, shadowed and empty passwords, duplicates, home directories and dot files |
-| **X Extras** (13) | the v1 features beyond CIS: Fail2Ban, unattended upgrades, ClamAV, chkrootkit, Lynis, Google Authenticator 2FA, key-only SSH, root lock, IPv6 off, ping off, extra kernel hardening, unused hardware modules — plus **undoing risky v1.0 settings** |
+| **X Extras** (12) | the v1 features beyond CIS: Fail2Ban, unattended upgrades, ClamAV, chkrootkit, Lynis, key-only SSH, root lock, IPv6 off, ping off, extra kernel hardening, unused hardware modules — plus **undoing risky v1.0 settings** |
+
+### Two-factor login (2FA)
+
+Control **5.1.2FA** (listed with the SSH controls, marked `+` because it is an optional extra) adds an authenticator-app code to SSH password logins:
+
+- After you apply it, every user who logs in over SSH is offered the setup: a QR code for an authenticator app and one-time emergency codes. They can skip it, and are asked again at each login until it is done.
+- Once a user has set it up, their SSH password login asks for the password and then a 6-digit code.
+- Logins with an SSH key are not asked for a code, and commands run without a terminal (`scp`, `rsync`, automation) are never interrupted by the offer.
+- It cannot be combined with "SSH key-only logins" (X.7), which switches password logins off.
+
+Select it with <kbd>/</kbd> `2fa` <kbd>Space</kbd> in Mission Control, or `--controls 5.1.2FA` on the command line.
 
 Every control explains *why* it matters, *what apply changes* and any *risk*. Review-only items (e.g. bootloader password, SUID review) are reported but never changed automatically. Separate partitions can't be created by a script; the audit tells you which are missing.
 
