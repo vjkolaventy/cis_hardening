@@ -86,15 +86,26 @@ sudo ./cis_hardening.sh --apply --upgrade
 sudo ./cis_hardening.sh --apply --init-aide
 ```
 
-Package operations refresh APT indexes, show an APT simulation, and require interactive approval; package removals are disabled. Package transactions have no package rollback. Package maintainer scripts may restart services during install or upgrade, and the optional upgrade can affect application dependencies and availability. Afterward, needrestart runs in batch/list-only mode to report service and kernel restart needs. The script does not itself restart services or reboot, but review package-maintainer effects and schedule any needed maintenance with the service owner.
+Install and upgrade refresh APT indexes, simulate the transaction, and prohibit package removals. The separate cleanup operations below preview removals and require interactive approval. Package transactions have no package rollback. Package maintainer scripts may restart services during install or upgrade, and the optional upgrade can affect application dependencies and availability. Afterward, needrestart runs in batch/list-only mode to report service and kernel restart needs. The script does not itself restart services or reboot, but review package-maintainer effects and schedule any needed maintenance with the service owner.
 
 The install-tools set supplies dependencies for the listed controls, including `needrestart`, auditd, AIDE, ClamAV, AppArmor utilities, unattended-upgrades, password-quality tools, and Lynis. Debian also installs its package-support inventory tool. Fail2ban and its systemd integration are added unless the host CrowdSec firewall bouncer is active; in that case, verify CrowdSec's SSH log acquisition and firewall enforcement. A Traefik bouncer covers proxied web traffic, not SSH. When both CrowdSec and Fail2ban are present, review whether their firewall decisions overlap.
 
 AIDE initialization creates an integrity baseline. Run it only after establishing that the host is in a trusted state. Configuration restore preserves the baseline; initialization refuses to overwrite an existing one. ClamAV scheduling records results in the system journal; delivery to a monitored destination must be configured separately.
 
+## Package cleanup
+
+Choose **Remove legacy packages** or **Remove unused dependencies**, then **Auto** or **Manual**. Auto selects the category candidates. Manual shows installed package names and versions, with Space to toggle rows. **Select all** checks the full list and lets you deselect exceptions. Review the APT simulation, including any dependent packages, before typing `REMOVE`.
+
+Legacy cleanup purges the selected packages and their packaged configuration. Unused cleanup removes packages that APT lists in its autoremove simulation. Review-only examples:
+
+```bash
+./cis_hardening.sh --dry-run --remove-legacy auto
+./cis_hardening.sh --dry-run --remove-unused manual
+```
+
 ## Terminal menu
 
-Run `sudo ./cis_hardening.sh` in a terminal to open the menu. Use Up/Down to move and Space or Enter to select a row. In the host controls checklist, Space toggles individual controls and Enter accepts the checked set. Press `q` to go back. Numeric choices followed by Enter also work on the main menu. After a run, press Enter to return. Changes use the same validation and confirmation steps as before.
+Run `sudo ./cis_hardening.sh` in a terminal to open the menu. The menu uses `dialog` when installed (`sudo apt install dialog` on Debian/Ubuntu). Use the arrows to move, Space to toggle checklist rows, Enter to accept, and Cancel or Esc to go back. Minimal hosts use the built-in keyboard menu, where `a` checks all rows in a checklist. After a run, press Enter to return. Changes use the same validation and confirmation steps as before.
 
 Results pair a symbol and a status label with the details. Green PASS identifies successful checks, orange REVIEW calls for inspection, red DRIFT identifies a confirmed configuration difference, and red ERROR marks an operation failure. DRIFT and REVIEW both count toward the review total. Set `NO_COLOR=1` for plain colors or use `--no-animation` to disable the spinner.
 

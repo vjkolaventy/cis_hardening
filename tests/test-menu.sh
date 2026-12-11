@@ -31,3 +31,14 @@ interactive_menu <<< $'9\n20261211T010101Z-abcdef12\nRESTORE\n' >/dev/null
 
 printf '%s\n' 'ok - interactive menu choices and cancellation'
 
+
+# Verify the Select all button reopens the same checklist with all rows checked.
+dialog() {
+    local argv=" $* "
+    if [[ $argv == *' telnetd 1 off '* && $argv == *' xinetd 2 off '* ]]; then return 3; fi
+    [[ $argv == *' telnetd 1 on '* && $argv == *' xinetd 2 on '* ]] || return 1
+    printf 'telnetd\n' >&3
+}
+dialog_rows Packages multi '' 'telnetd|1' 'xinetd|2'
+[[ $PICKED == telnetd ]]
+unset -f dialog

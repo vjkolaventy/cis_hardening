@@ -12,6 +12,7 @@ AUDIT_FILE=/etc/audit/rules.d/50-cis-hardening.rules
 F2B_FILE=/etc/fail2ban/jail.d/90-cis-hardening.local
 PW_FILE=/etc/security/pwquality.conf.d/90-cis-hardening.conf
 APT_FILE=/etc/apt/apt.conf.d/99cis-periodic
+CLEANUP_SELECTION=''
 MODE=audit ROLE=server CONTROLS=sysctl,permissions ACCESS='' ADMIN='' SOURCE='' ACTION='' RUN_ID=''
 ANIMATION=1 INTERACTIVE=0 AUDIT_LOGS='' RUN='' SPINNER='' TMPFILE='' FINDINGS=0 FAILURES=0
 OS_ID='' OS_SUITE='' USERS='' EXPIRY_DAYS=''
@@ -29,6 +30,7 @@ Aureum CIS Hardening 2.0 | Debian 12/13 and Ubuntu 22.04/24.04/26.04 LTS
   cis_hardening.sh --apply --install-tools | --apply --upgrade | --apply --init-aide
   cis_hardening.sh --dry-run|--apply --password-expiry-days 90 --users alice,bob
   cis_hardening.sh --interactive [--no-animation]
+  cis_hardening.sh --dry-run|--apply --remove-legacy|--remove-unused auto|manual
   cis_hardening.sh --help | --version
 
 Run without arguments in a terminal to open the menu. Piped or redirected runs default to audit.
@@ -111,7 +113,7 @@ parse() {
             --audit|--dry-run|--apply)
                 ((MODE_ARG == 0)) || { die_usage 'Select one mode'; return 2; }
                 MODE_ARG=1; MODE=${1#--} ;;
-            --role|--controls|--audit-logs|--access|--admin|--source|--password-expiry-days|--users|--restore|--confirm-access)
+            --role|--controls|--audit-logs|--access|--admin|--source|--password-expiry-days|--users|--restore|--confirm-access|--remove-legacy|--remove-unused)
                 [[ $# -ge 2 && -n $2 && $2 != --* ]] || { die_usage "Missing value for $1"; return 2; }
                 case $1 in
                     --role) ROLE_ARG=1; ROLE=$2 ;;
@@ -121,6 +123,9 @@ parse() {
                     --admin) ADMIN=$2 ;;
                     --source) SOURCE=$2 ;;
                     --password-expiry-days) set_action aging || return 2; EXPIRY_DAYS=$2 ;;
+                    --remove-legacy|--remove-unused)
+                        set_action "${1#--}" || return 2
+                        case $2 in auto|manual) CLEANUP_SELECTION=$2 ;; *) die_usage 'Choose auto or manual'; return 2 ;; esac ;;
                     --users) USERS=$2 ;;
                     --restore|--confirm-access) set_action "${1#--}" || return 2; RUN_ID=$2 ;;
                 esac
@@ -1202,11 +1207,66 @@ host_audit() {
     finding 'Review su/PAM authorization, password aging, privileged group membership and remote account sources'
     say 'TOOLS   Legacy chkrootkit automation retired. Review site detection coverage and last successful alert delivery.'
 }
+# Inventory has three columns: installed binary package, installed version, base name.
+cleanup_inventory() {
+    dpkg-query -W -f='${db:Status-Status}\t${binary:Package}\t${Version}\t${Package}\n' |
+        awk -F '\t' '$1=="installed" {print $2 "\t" $3 "\t" $4}'
+}
+
+cleanup_candidates() {
+    local inventory simulated native
+    inventory=$(cleanup_inventory) || return 1
+    if [[ $ACTION == remove-legacy ]]; then
+        awk -F '\t' '$3 ~ /^(telnetd|nis|yp-tools|rsh-client|rsh-redone-client|xinetd)$/ {print $1 "|" $2}' <<< "$inventory"
+    else
+        native=$(dpkg --print-architecture) || return 1
+        simulated=$(apt-get -s autoremove) || return 1
+        # Match APT's exact package identity, including architecture where present.
+        awk -F '\t' -v native="$native" 'NR==FNR {
+                ver[$1]=$2; if ($1 == $3 ":" native) ver[$3]=$2; next
+            }
+            {split($0,a," "); if (a[1]=="Remv" && a[2] in ver) print a[2] "|" ver[a[2]]}' \
+            <(printf '%s\n' "$inventory") <(printf '%s\n' "$simulated")
+    fi
+}
+
+cleanup_packages() {
+    local candidates row selected= plan reply again rc
+    local -a rows pkgs command
+    candidates=$(cleanup_candidates) || return 1
+    if [[ -z $candidates ]]; then say 'No installed cleanup candidates in this category.'; return 0; fi
+    mapfile -t rows <<< "$candidates"
+    pkgs=()
+    if [[ $CLEANUP_SELECTION == manual ]]; then
+        [[ -t 0 && -t 1 ]] || { die_usage 'Manual package selection requires a terminal'; return 2; }
+        pick_rows 'Packages to remove  /  installed version' multi '' "${rows[@]}" || {
+            rc=$?; if (( rc == 10 )); then say 'Cancelled'; return 0; fi; return "$rc"; }
+        selected=$PICKED
+    fi
+    for row in "${rows[@]}"; do
+        row=${row%%|*}
+        if [[ $CLEANUP_SELECTION == auto || ,$selected, == *,"$row",* ]]; then pkgs+=("$row"); fi
+    done
+    (( ${#pkgs[@]} )) || { say 'No packages selected.'; return 0; }
+    command=(apt-get -o APT::Get::AutomaticRemove=false -o APT::Get::Assume-Yes=false)
+    if [[ $ACTION == remove-legacy ]]; then command+=(purge); else command+=(remove); fi
+    command+=(-- "${pkgs[@]}")
+    plan=$("${command[0]}" -s "${command[@]:1}") || return 1
+    printf '\nAPT removal preview\n%s\n' "$plan"
+    [[ $MODE == apply ]] || return 0
+    [[ -t 0 && -t 1 ]] || { fail 'Package removal requires a terminal'; return 1; }
+    printf 'Type REMOVE to apply this APT plan: '
+    if ! read -r reply || [[ $reply != REMOVE ]]; then say 'Cancelled'; return 0; fi
+    again=$("${command[0]}" -s "${command[@]:1}") || return 1
+    [[ $again == "$plan" ]] || { fail 'The APT plan changed. Review a fresh preview.'; return 1; }
+    NEEDRESTART_SUSPEND=1 "${command[@]}"
+}
+
 packages() {
     local -a args
     local reply plan
     if [[ $ACTION == install-tools ]]; then
-        args=(install --no-install-recommends auditd needrestart aide aide-common
+        args=(install --no-install-recommends dialog auditd needrestart aide aide-common
             clamav clamav-freshclam apparmor apparmor-utils unattended-upgrades
             cracklib-runtime wamerican libpam-pwquality libpwquality-tools lynis)
         if systemctl is-active --quiet crowdsec-firewall-bouncer.service 2>/dev/null; then
@@ -1266,7 +1326,42 @@ run_controls() {
 }
 # Each row is label|description. Single-choice lists return the highlighted index.
 # Checklists return a comma-separated list of checked labels.
+dialog_rows() {
+    local title=$1 kind=$2 initial=$3
+    shift 3
+    local -a rows=("$@") items opts
+    local row tag detail output code i state all=0
+    while :; do
+        items=(); opts=(--backtitle 'AUREUM  /  CIS HARDENING' --title "$title"
+                        --clear --output-fd 3 --cancel-label Back)
+        for i in "${!rows[@]}"; do
+            row=${rows[i]}; tag=${row%%|*}; detail=${row#*|}
+            if [[ $kind == multi ]]; then
+                state=off
+                if (( all )) || [[ ,$initial, == *,"$tag",* ]]; then state=on; fi
+                items+=("$tag" "$detail" "$state")
+            else
+                items+=("$((i+1))" "$tag  |  $detail")
+            fi
+        done
+        if [[ $kind == multi ]]; then
+            opts+=(--extra-button --extra-label 'Select all' --separate-output --checklist
+                   'Space toggles a row. Select all checks every row for further editing.' 0 0 0)
+        else opts+=(--menu 'Use the arrow keys to move and Enter to choose.' 0 0 0); fi
+        code=0
+        output=$(LC_ALL="${menu_locale:-C}" dialog "${opts[@]}" "${items[@]}" 3>&1 1>&2) || code=$?
+        case $code in
+            0) [[ -n $output ]] || return 10
+               PICKED=${output//$'\n'/,}; return 0 ;;
+            3) all=1 ;;
+            1|255) return 10 ;;
+            *) return 2 ;;
+        esac
+    done
+}
+
 pick_rows() {
+    if have dialog; then dialog_rows "$@"; return $?; fi
     local title=$1 kind=$2 initial=$3
     shift 3
     local -a rows=("$@") marks=()
@@ -1299,7 +1394,7 @@ pick_rows() {
             printf '%s\n' "$UI_RESET"
         done
         printf '\n%sUp/Down%s move   ' "$UI_CYAN" "$UI_RESET"
-        if [[ $kind == multi ]]; then printf 'Space toggle   Enter accept'
+        if [[ $kind == multi ]]; then printf 'Space toggle   a select all   Enter accept'
         else printf 'Space/Enter select'; fi
         printf '   q back\n%s%s%s%s' "$UI_AMBER" "$message" "$UI_RESET" "$digits"
         IFS= read -rsn1 key || return 2
@@ -1314,6 +1409,7 @@ pick_rows() {
                 esac
                 digits=''; message='' ;;
             [0-9]) if (( ${#digits} < 2 )); then digits+=$key; fi ;;
+            a|A) if [[ $kind == multi ]]; then for i in "${!marks[@]}"; do marks[i]=1; done; fi ;;
             q|Q) return 10 ;;
             ' '|'')
                 if [[ -n $digits ]]; then
@@ -1349,6 +1445,8 @@ MENU_ROWS=(
     'Restore a run|Recover tracked settings'
     'Confirm SSH access|Use a second session'
     'Help|Commands and exit codes'
+    'Remove legacy packages|Installed legacy software'
+    'Remove unused dependencies|APT autoremove candidates'
     'Exit|Close menu'
 )
 
@@ -1372,7 +1470,7 @@ interactive_menu() {
             render_menu
             read -r -p 'Choice: ' choice || return 2
         fi
-        if [[ $choice =~ ^([1-9]|10|11)$ ]]; then
+        if [[ $choice =~ ^([1-9]|1[0-3])$ ]]; then
             local row=${MENU_ROWS[choice-1]}
             printf '\n  %-29s | %s\n\n' "${row%%|*}" "${row#*|}"
         fi
@@ -1456,6 +1554,12 @@ interactive_menu() {
                 fi
                 return 0 ;;
             11) usage ;;
+            12|13)
+                local category=remove-legacy
+                [[ $choice != 13 ]] || category=remove-unused
+                pick_rows 'Package selection' single '' 'Auto|Select all category candidates' 'Manual|Choose individual packages or select all' || { [[ $? == 10 ]] && continue; return 2; }
+                if [[ $PICKED == 1 ]]; then mode=auto; else mode=manual; fi
+                MENU_ARGS=(--apply "--$category" "$mode"); return 0 ;;
             0) return 10 ;;
             *) printf '%s\n' 'Choose a listed number.' ;;
         esac
@@ -1508,7 +1612,8 @@ $legacy"
     fi
     if [[ $MODE == audit || $MODE == dry-run ]] && [[ $ACTION != restore && $ACTION != confirm-access ]]; then
         if [[ $MODE == dry-run ]]; then say "PLAN    role=$ROLE controls=$CONTROLS operation=${ACTION:-baseline} access=${ACCESS:-none}; no changes"; fi
-        if [[ $ACTION == aging ]]; then age_accounts || return 1
+        if [[ $ACTION == remove-legacy || $ACTION == remove-unused ]]; then cleanup_packages || return $?
+        elif [[ $ACTION == aging ]]; then age_accounts || return 1
         else run_controls && host_audit || return 1; fi
     else
         umask 077
@@ -1529,6 +1634,7 @@ $legacy"
                     fail 'Password aging operation failed'; return 1
                 fi
                 [[ -z $RUN ]] || rm -f -- "$RUN/in-progress" || return 1 ;;
+            remove-legacy|remove-unused) cleanup_packages || return $? ;;
             install-tools|upgrade) packages || { fail 'Package operation failed'; return 1; } ;;
             init-aide) init_aide || { fail 'AIDE initialization failed'; return 1; }
                 [[ -z $RUN ]] || rm -f -- "$RUN/in-progress" || return 1 ;;

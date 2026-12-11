@@ -29,3 +29,28 @@ verify_password_checker
 printf 'dictpath = /missing-ci-dictionary\n' >> /etc/security/pwquality.conf
 if verify_password_checker >/dev/null 2>&1; then echo 'Missing dictionary accepted' >&2; exit 1; fi
 echo 'ok - installed AIDE options, package schedule, PAM module and pwscore'
+
+
+# Verify the packaged dialog widget is usable with a real pseudo-terminal.
+dialog_output=$(printf '\n' | SHELL=/bin/bash TERM=xterm timeout 8 script -qec \
+    'source /src/cis_hardening.sh; dialog_rows Test single "" "Auto|Select candidates" "Manual|Choose rows" && echo "PICKED=$PICKED"' /dev/null)
+[[ $dialog_output == *PICKED=1* ]]
+
+# Real dpkg/APT inventory in this disposable container. No host packages are touched.
+mkdir -p /fixtures/pkg/DEBIAN
+cat > /fixtures/pkg/DEBIAN/control <<'PKG'
+Package: cis-cleanup-fixture
+Architecture: all
+Version: 1
+Maintainer: CI <ci@example.invalid>
+Description: Synthetic unused dependency
+PKG
+dpkg-deb --build /fixtures/pkg /fixtures/fixture.deb >/dev/null
+dpkg -i /fixtures/fixture.deb >/dev/null
+apt-mark auto cis-cleanup-fixture >/dev/null
+ACTION=remove-unused
+CLEANUP_SELECTION=auto
+MODE=dry-run
+plan=$(cleanup_packages)
+[[ $plan == *'Remv cis-cleanup-fixture '* ]]
+dpkg-query -W -f='${db:Status-Status}' cis-cleanup-fixture | grep -Fx installed
