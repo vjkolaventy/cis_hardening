@@ -2700,11 +2700,11 @@ N0=""
 COLS=0 LINES=0 LIW=0 RIW=0 PH=0
 ROWS=() CUR=0 TOP=0 FOCUS=tree BTN=0 SHOW_ALL=0
 MSG="" MSG_T=0 RESIZED=0 SCORE_SHOWN=0
-# The first letter of each of the first six is its shortcut key. Apply is last, sits apart on
-# the right and has no shortcut, so it cannot be pressed by accident.
-BUTTONS=("Profile" "Settings" "Audit" "Dry run" "Help" "Quit" "Apply")
-BTN_ICON=("◈" "≡" "▶" "◇" "?" "✕" "✦")
-BTN_APPLY=6
+# The first letter of each button is its shortcut key, except Apply: it is orange and has no
+# shortcut, so it cannot be pressed by accident.
+BUTTONS=("Profile" "Settings" "Audit" "Dry run" "Apply" "Help" "Quit")
+BTN_ICON=("◈" "≡" "▶" "◇" "✦" "?" "✕")
+BTN_APPLY=4
 SETTINGS_SIG0="" SETTINGS_REVIEWED=0
 SPIN=(⠋ ⠙ ⠹ ⠸ ⠼ ⠴ ⠦ ⠧ ⠇ ⠏)
 GCOL=(196 202 208 214 220 226 190 154 118 82 46)
@@ -3104,26 +3104,21 @@ draw_main() {
     done
     OUT+="${E}$((PH + 4));1H${E}0;38;5;${bc};48;5;${P_BG}m╰${HLINE:0:LIW}┴${HLINE:0:RIW}╯"
     # buttons
-    local b bl="" blen=0 name ap bgc
-    for ((b = 0; b < BTN_APPLY; b++)); do
+    local b bl="" blen=0 name
+    for b in "${!BUTTONS[@]}"; do
         name=${BUTTONS[b]}
-        if [[ $FOCUS == buttons && $b == "$BTN" ]]; then
-            grad_color $((b * 1000 / (BTN_APPLY - 1)))
+        if ((b == BTN_APPLY)); then # orange at rest, red when it has the focus
+            if [[ $FOCUS == buttons && $b == "$BTN" ]]; then bl+="${E}0;1;38;5;231;48;5;196m ▶ $name ${E}0;48;5;${P_BG2}m "
+            else bl+="${E}0;1;38;5;231;48;5;166m ${BTN_ICON[b]} $name ${E}0;48;5;${P_BG2}m "; fi
+        elif [[ $FOCUS == buttons && $b == "$BTN" ]]; then
+            grad_color $((b * 1000 / (${#BUTTONS[@]} - 1)))
             bl+="${E}0;1;38;5;231;${GC}m ${BTN_ICON[b]} ${E}0;1;4;38;5;226;${GC}m${name:0:1}${E}0;1;38;5;231;${GC}m${name:1} ${E}0;48;5;${P_BG2}m "
         else
             bl+="${E}0;38;5;${P_DIM};48;5;237m ${BTN_ICON[b]} ${E}0;1;38;5;220;48;5;237m${name:0:1}${E}0;38;5;${P_TXT};48;5;237m${name:1} ${E}0;48;5;${P_BG2}m "
         fi
         blen=$((blen + ${#name} + 5))
     done
-    # Apply: alone at the right edge, orange at rest and red when it has the focus
-    if [[ $FOCUS == buttons && $BTN == "$BTN_APPLY" ]]; then
-        ap="${E}0;1;38;5;231;48;5;196m ▶ ${BUTTONS[BTN_APPLY]} "
-    else
-        ap="${E}0;1;38;5;231;48;5;166m ${BTN_ICON[BTN_APPLY]} ${BUTTONS[BTN_APPLY]} "
-    fi
-    bgc=$((COLS - blen - ${#BUTTONS[BTN_APPLY]} - 6))
-    ((bgc < 0)) && bgc=0
-    OUT+="${E}$((LINES - 1));1H${E}0;48;5;${P_BG2}m ${bl}${SPACES:0:bgc}${ap}${E}0;48;5;${P_BG2}m "
+    OUT+="${E}$((LINES - 1));1H${E}0;48;5;${P_BG2}m ${bl}${SPACES:0:COLS-blen-1}"
     local hint=" ↑↓ move  ←→ fold  ␣ select  ⏎ open  ⇥ buttons  / find  l show all levels  A select all failing  N select none"
     if ((msg_on)); then # messages take over the key-hint line, where there is room for the whole text
         fit " ● $MSG" "$COLS"
@@ -3888,7 +3883,7 @@ help_file() {
   d  dry run selection     h  help                     q / Esc  quit
   /  find a control        l  show / hide controls outside your profile
   A  select all failing    N  select none
-  Apply has no shortcut key on purpose: Tab to the button bar, move right to Apply, press Enter.
+  Apply (orange, next to Dry run) has no shortcut key on purpose: Tab, move right to it, Enter.
   The first time you apply with untouched settings, they are shown for a last check.
 
 #Status icons
@@ -3990,7 +3985,7 @@ tui_main() {
                 RIGHT) ((BTN < ${#BUTTONS[@]} - 1)) && ((BTN++)); continue ;;
                 TAB | UP | ESC) FOCUS=tree; continue ;;
                 ENTER | SPACE)
-                    case $BTN in 0) KEY=p ;; 1) KEY=s ;; 2) KEY=a ;; 3) KEY=d ;; 4) KEY=h ;; 5) KEY=q ;; 6) KEY=APPLY ;; esac ;;
+                    case $BTN in 0) KEY=p ;; 1) KEY=s ;; 2) KEY=a ;; 3) KEY=d ;; 4) KEY=APPLY ;; 5) KEY=h ;; 6) KEY=q ;; esac ;;
             esac
         fi
         case $KEY in
