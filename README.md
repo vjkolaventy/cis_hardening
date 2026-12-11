@@ -2,7 +2,7 @@
   <tr align="center" bgcolor="#FFFFFF"><td colspan="3"><img align="center" src="https://github.com/user-attachments/assets/c469f501-b62c-4b0d-b46f-590dd4eab013" /></td></tr>
   <tr align="center" bgcolor="#FFFFFF">
     <td><img src="https://komarev.com/ghpvc/?username=vjkolaventy&label=+++Views:&color=orange&style=flat" alt="views" /></td>
-    <td><img src="https://img.shields.io/badge/%20%20Version-v1.0-green&style=flat" /></td>
+    <td><img src="https://img.shields.io/badge/%20%20Version-v2.0-green&style=flat" /></td>
     <td><img src="https://img.shields.io/badge/License-GPLv3-blue.svg" /></td>
   </tr>
   <tr align="center">
@@ -10,77 +10,131 @@
     <td><img src="https://img.shields.io/badge/Debian-D70A53?style=for-the-badge&logo=debian&logoColor=white" /></td>
     <td><img src="https://img.shields.io/badge/Ubuntu-E95420?style=for-the-badge&logo=ubuntu&logoColor=white" /></td>
   </tr>
-  <tr><td colspan="3">
-<h3 align="center">CIS HARDENING SCRIPT FOR DEBIAN >= 12 AND UBUNTU >= 18.04</h3>
-<p style="text-align: justify;">This is a bash script inspired from <a href="https://github.com/ovh/debian-cis">CIS Debian 11/12 Hardening"</a> and <a href="https://github.com/captainzero93/security_harden_linux">Ubuntu / Debian Linux Security Hardening Scripts</a>. This script will help you to do the following:
-  <ul>
-    <li>Remove unnecessary packages installed by default</li>
-    <li>Disable unused modules loaded by default</li>
-    <li>Disable IPV6</li>
-    <li>Disable USB Devices & Storage</li>
-    <li>Configure kernel hardening settings</li>
-    <li>Configure hardening settings to SSHD</li>
-    <li>Setup and configure UFW firewall</li>
-    <li>Setup ClamAV antivirus</li>
-    <li>Setup and configure Apparmor</li>
-    <li>Setup Chrony to synchronise system time</li>
-    <li>Setup Advanced Intrusion Detection Environment (AIDE)</li>
-    <li>Setup Auditd for monitoring & logging security events</li>
-    <li>Setup Rkhunter for rootkit scanning</li>
-    <li>Apply recommended file & directory permissions</li>
-    <li>Disable root login for enhanced security</li>
-    <li>Disable root login for enhanced security</li>
-    <li>Limit su (superuser) to wheel members</li>
-    <li>Setup pw_quality to enforce strong passwords</li>
-    <li>Secure system boot settings</li>
-    <li>Setup Google 2FA authentication</li>
-    <li>Enable automatic updates</li>
-    <li>Setup Lynis for security auditing & vulnerbility detection</li>
-  </ul>
-</p>
-
-#### HARDENING TIPS
-My personal preference is Debian netinst distribution. Install the server with just Openssh-server. Create partitions with the following options for better hardening. (&check;=apply &cross;=dont apply) 
-
-<table>
-  <tr><th>Partition</th><th colspan="3" align="center">Options</th></tr>
-  <tr><td></td><td align="center">nodev</td><td align="center">noexec</td><td align="center">nosuid</td></tr>
-  <tr><td>/</td><td align="center">&check;</td><td align="center">&cross;</td><td align="center">&cross;</td></tr>
-  <tr><td>/boot</td><td align="center">&check;</td><td align="center">&cross;</td><td align="center">&check;</td></tr>
-  <tr><td>/home</td><td align="center">&check;</td><td align="center">&check;</td><td align="center">&check;</td></tr>
-  <tr><td>/var</td><td align="center">&check;</td><td align="center">&cross;</td><td align="center">&check;</td></tr>
-  <tr><td>/var/log</td align="center"><td align="center">&check;</td><td align="center">&check;</td><td align="center">&check;</td></tr>
-  <tr><td>/var/log/audit</td><td align="center">&check;</td><td align="center">&check;</td><td align="center">&check;</td></tr>
-  <tr><td>/dev</td><td align="center">&cross;</td><td align="center">&check;</td><td align="center">&check;</td></tr>
-  <tr><td>/dev/shm</td><td align="center">&check;</td><td align="center">&check;</td><td align="center">&check;</td></tr>
-  <tr><td>/run</td><td align="center">&check;</td><td align="center">&cross;</td><td align="center">&check;</td></tr>
-  <tr><td>/tmp</td><td align="center">&check;</td><td align="center">&check;</td><td align="center">&check;</td></tr>
-  <tr><td>/var/tmp</td><td align="center">&check;</td><td align="center">&check;</td><td align="center">&check;</td></tr>
 </table>
 
-In case you are using Grub, you should consider securing it with a password.
+<h3 align="center">AUREUM CIS HARDENING v2 · MISSION CONTROL</h3>
+<p align="center">Interactive CIS benchmark audit, dry-run and hardening for Debian 12 / 13 and Ubuntu 22.04 / 24.04 / 26.04 LTS — one Bash file, no dependencies.</p>
 
-#### PRE-REQUISITES
-Default install of Debian does not include 'sudo'. You will need to install sudo, add a new non-root user (or an existing non-root user) to sudoers. Ubuntu comes with sudo pre-installed, just make sure that the user login you intend to use for running this script has sudo privileges.
+![Mission Control](docs/img/mission-control.png)
+
+## What's new in v2
+
+- **Mission Control** — a full-screen, colourful terminal UI written in pure Bash. Move with the arrow keys, select with <kbd>Space</kbd>, act with <kbd>Enter</kbd>. Animated splash scan, live score gauge, split-pane details for every control, an animated apply screen with a live log.
+- **Read-only audit** (`--audit`) and **dry run** (`--dry-run`) — the dry run prints the exact diff of every file and every command, and changes nothing.
+- **Updated to the current CIS benchmarks** — controls follow the layout of CIS Debian Linux 12 v2.0.0, Debian 13 v1.1.0 and Ubuntu 22.04 v3.0.0 / 24.04 v2.0.0 / 26.04 v1.0.0.
+- **Profiles** — Level 1 / Level 2, Server / Workstation, switchable in the UI or with `--profile`.
+- **Backups and one-command undo** — every changed file is backed up per run; `--restore RUN_ID` puts it all back.
+- **Lock-out protection** — SSH changes are validated with `sshd -t` and rolled back if invalid; UFW always allows the port sshd really listens on before it is enabled; controls with side effects are never pre-selected when the feature looks in use (e.g. IP forwarding on a Docker host).
+
+## Quick start
 
 ```bash
-# run below commands as root. replace username with the name you want
-apt install sudo -y
-useradd username
-usermod -aG sudo username
-```
-
-#### USING THE SCRIPT
-**$\textcolor{red}{WARNING:}$** *This is script is meant to be run on a fresh install. Some options in script can potentially lock you out and make your system unusable. This script DID NOT WORK for me on cloud-init virtual machine in Proxmox. Be sure to backup up your system before running this script. Use the script at your own risk!*
-<p>To use the script simply download it and run it with sudo priviliges. When you are done with the hardening process, you can check your system hardening score with <a href="https://github.com/CISOfy/lynis">Lynis</a> which can installed using this script.</p>
-
-```
-wget https://raw.githubusercontent.com/vjkolaventy/cis_hardening/refs/heads/main/cis_hardening.sh
+wget https://raw.githubusercontent.com/vjkolaventy/cis_hardening/refs/heads/claude/v2/cis_hardening.sh
 chmod +x cis_hardening.sh
-sudo ./cis_hardening.sh
+
+sudo ./cis_hardening.sh             # Mission Control (interactive)
+sudo ./cis_hardening.sh --audit     # read-only report, exit code 3 if anything fails
+sudo ./cis_hardening.sh --dry-run   # exact plan, nothing changed
 ```
 
-<img width="1734" height="1991" alt="image" src="https://github.com/user-attachments/assets/564f33be-b755-43df-ba59-d702b5036d10" />
+Run it with `sudo` from your normal admin account (not a root login) — the script uses `$SUDO_USER` to keep you in the SSH allow-group and to refuse root-locking or key-only SSH when that would lock you out. The terminal must be at least 100×28.
 
-</td></tr>
-</table>
+> **WARNING:** Hardening changes how people and programs can log in. Take a snapshot or backup, keep a second session (or console access) open, and dry-run first. Use at your own risk.
+
+### Keys
+
+| Key | Action |
+|---|---|
+| <kbd>↑</kbd> <kbd>↓</kbd> <kbd>PgUp</kbd> <kbd>PgDn</kbd> | move through sections and controls |
+| <kbd>←</kbd> <kbd>→</kbd> | fold / unfold a section |
+| <kbd>Space</kbd> | select a control — on a section header, select all failing controls in it |
+| <kbd>Enter</kbd> | section: fold · control: actions menu (re-check, dry-run or apply just this one) · button: activate |
+| <kbd>Tab</kbd> | jump to the button bar (Audit · Dry run · Apply · Profile · Settings · Help · Quit) |
+| <kbd>a</kbd> <kbd>d</kbd> <kbd>x</kbd> | audit · dry run · apply |
+| <kbd>p</kbd> <kbd>s</kbd> <kbd>/</kbd> <kbd>h</kbd> | profile · settings · find a control · show controls outside your profile |
+| <kbd>?</kbd> <kbd>q</kbd> | help · quit |
+
+Status icons: ✔ pass · ✘ fail · ◆ review (manual check) · ○ not applicable · ↻ configured, active after reboot · ⚠ has side effects.
+
+<p>
+<img src="docs/img/splash.png" width="49%" />
+<img src="docs/img/apply.png" width="49%" />
+</p>
+
+![Dry-run plan](docs/img/dry-run-plan.png)
+
+### Command line
+
+```text
+--audit | --dry-run | --apply [--yes] | --restore RUN_ID | --list | --list-runs
+-p, --profile     l1-server (default) | l2-server | l1-workstation | l2-workstation
+-c, --controls    failing (default) | all | comma list of IDs or sections, e.g. 5.1,3.3,X.2
+--email ADDR      alerts for Fail2Ban / auditd / chkrootkit (default root)
+--ports LIST      extra UFW ports, e.g. 80/tcp,443/tcp,51820/udp
+--ssh-group NAME  SSH allow-group (default sshusers)
+--outgoing P      UFW outgoing policy: allow (default) | deny
+--report FILE     also write the audit / plan to a plain-text file
+--force           allow apply on an unsupported OS or in a container
+```
+
+Unattended example: `sudo ./cis_hardening.sh --apply --yes --profile l1-server --controls 3.3,5.1,5.3`
+
+## What it covers (217 controls)
+
+| Section | Highlights |
+|---|---|
+| **1 Initial Setup** (34) | unused filesystem modules, mount options for /tmp, /dev/shm, /home, /var…, AppArmor, GRUB permissions, ASLR, ptrace, core dumps, banners |
+| **2 Services** (37) | unneeded servers and clients, single time-sync daemon, cron permissions and allow-lists |
+| **3 Network** (17) | wireless/Bluetooth, DCCP/TIPC/RDS/SCTP, all CIS network sysctls |
+| **4 Host Firewall** (6) | UFW installed, active, loopback rules, default deny, open-port review |
+| **5 Access Control** (60) | 22 sshd settings (strong ciphers/MACs/KEX detected per OpenSSH version), sudo (`use_pty`, log, timeout), su restriction, pam_faillock, pwquality, pwhistory, `nullok`, yescrypt, login.defs, root and system accounts, TMOUT, umask |
+| **6 Logging & Auditing** (34) | journald, log permissions, auditd with the full CIS rule set (per-CPU syscall filtering, immutable mode), AIDE with audit-tool protection |
+| **7 System Maintenance** (16) | account database permissions, world-writable/unowned/SUID review, shadowed and empty passwords, duplicates, home directories and dot files |
+| **X Extras** (13) | the v1 features beyond CIS: Fail2Ban, unattended upgrades, ClamAV, chkrootkit, Lynis, Google Authenticator 2FA, key-only SSH, root lock, IPv6 off, ping off, extra kernel hardening, unused hardware modules — plus **undoing risky v1.0 settings** |
+
+Every control explains *why* it matters, *what apply changes* and any *risk*. Review-only items (e.g. bootloader password, SUID review) are reported but never changed automatically. Separate partitions can't be created by a script; the audit tells you which are missing.
+
+The score is passing ÷ automatable checks in your profile (Extras excluded). This is a curated implementation of the benchmark guidance, **not a CIS-CAT certification**. Control numbers follow the benchmark's section layout and may differ slightly between benchmark versions.
+
+## Files it manages
+
+Drop-in files wherever the OS supports them, so your own configuration stays untouched:
+
+`/etc/ssh/sshd_config.d/00-cis-hardening.conf` · `/etc/sysctl.d/99-zz-cis-hardening.conf` · `/etc/modprobe.d/cis-hardening.conf` · `/etc/sudoers.d/60-cis-hardening` (validated with `visudo`) · `/etc/default/grub.d/60-cis-hardening.cfg` · `/etc/audit/rules.d/50-cis-*.rules` · `/etc/systemd/journald.conf.d/60-cis-hardening.conf` · `/etc/profile.d/60-cis-*.sh` · `/etc/security/limits.d/60-cis-hardening.conf`
+
+Backups and logs: `/var/backups/cis-hardening/run-<id>/` (`files/`, `manifest`, `run.log`, `report.txt`).
+
+## Upgrading from v1.0
+
+v1.0 had settings that can break systems. Control **X.1** detects and undoes them, and is pre-selected when found:
+
+- `vfat` blacklisted — breaks the UEFI `/boot/efi` partition
+- `squashfs` blacklisted — breaks every snap on Ubuntu
+- `nousb` on the kernel command line — disables USB keyboards
+- `hidepid=2` on `/proc` without a `gid=` — can break systemd-logind
+- `chmod -R 440 /etc/sudoers.d` — makes the directory untraversable
+
+v2 also fixes the v1 bugs where the task names in the run log didn't match the tasks, `auditctl -D | handle_error` always reported an error, the chkrootkit `sed` was malformed, `GRUB_CMDLINE_LINUX` was overwritten, and audit rules were never loaded.
+
+## Partitioning tips
+
+My personal preference is the Debian netinst image with only OpenSSH server. Create separate partitions with these options (CIS 1.1.2):
+
+| Partition | nodev | noexec | nosuid |
+|---|:-:|:-:|:-:|
+| /tmp, /var/tmp, /dev/shm | ✓ | ✓ | ✓ |
+| /var/log, /var/log/audit | ✓ | ✓ | ✓ |
+| /home | ✓ | | ✓ |
+| /var | ✓ | | ✓ |
+
+## Requirements
+
+Debian 12/13 or Ubuntu 22.04/24.04/26.04 with systemd, Bash 5, `sudo`. Debian does not install `sudo` by default:
+
+```bash
+# as root
+apt install sudo -y
+usermod -aG sudo yourname
+```
+
+Inspired by [ovh/debian-cis](https://github.com/ovh/debian-cis) and [captainzero93/security_harden_linux](https://github.com/captainzero93/security_harden_linux). Check your hardening independently with [Lynis](https://github.com/CISOfy/lynis) (`sudo lynis audit system`, installable via control X.6).
