@@ -1231,7 +1231,7 @@ cleanup_candidates() {
 }
 
 cleanup_packages() {
-    local candidates row selected= plan reply again rc
+    local candidates row selected='' plan reply again rc
     local -a rows pkgs command
     candidates=$(cleanup_candidates) || return 1
     if [[ -z $candidates ]]; then say 'No installed cleanup candidates in this category.'; return 0; fi
