@@ -60,6 +60,7 @@ UFW_OUTGOING=allow # allow | deny
 ADMIN_USER=${SUDO_USER:-}
 [[ $ADMIN_USER == root ]] && ADMIN_USER=""
 
+SETTINGS_TOUCHED=0 # 1 once a setting was given on the command line
 RUN_ID=""
 RUN_DIR=""
 RUN_LOG=/dev/null
@@ -164,11 +165,11 @@ parse_args() {
                 esac
                 shift ;;
             -c | --controls) CONTROLS_ARG=${2:-}; shift ;;
-            --email) ADMIN_EMAIL=${2:-root}; shift ;;
-            --ports) EXTRA_PORTS=${2:-}; shift ;;
-            --ssh-group) SSH_GROUP=${2:-sshusers}; shift ;;
-            --admin) ADMIN_USER=${2:-}; shift ;;
-            --outgoing) UFW_OUTGOING=${2:-allow}; shift ;;
+            --email) ADMIN_EMAIL=${2:-root}; SETTINGS_TOUCHED=1; shift ;;
+            --ports) EXTRA_PORTS=${2:-}; SETTINGS_TOUCHED=1; shift ;;
+            --ssh-group) SSH_GROUP=${2:-sshusers}; SETTINGS_TOUCHED=1; shift ;;
+            --admin) ADMIN_USER=${2:-}; SETTINGS_TOUCHED=1; shift ;;
+            --outgoing) UFW_OUTGOING=${2:-allow}; SETTINGS_TOUCHED=1; shift ;;
             --report) REPORT_FILE=${2:-}; shift ;;
             --no-color) NO_COLOR=1 ;;
             --force) FORCE=1 ;;
@@ -2699,7 +2700,12 @@ N0=""
 COLS=0 LINES=0 LIW=0 RIW=0 PH=0
 ROWS=() CUR=0 TOP=0 FOCUS=tree BTN=0 SHOW_ALL=0
 MSG="" MSG_T=0 RESIZED=0 SCORE_SHOWN=0
-BUTTONS=("▶ Audit" "◇ Dry run" "✦ Apply" "◈ Profile" "≡ Settings" "? Help" "✕ Quit")
+# The first letter of each of the first six is its shortcut key. Apply is last, sits apart on
+# the right and has no shortcut, so it cannot be pressed by accident.
+BUTTONS=("Profile" "Settings" "Audit" "Dry run" "Help" "Quit" "Apply")
+BTN_ICON=("◈" "≡" "▶" "◇" "?" "✕" "✦")
+BTN_APPLY=6
+SETTINGS_SIG0="" SETTINGS_REVIEWED=0
 SPIN=(⠋ ⠙ ⠹ ⠸ ⠼ ⠴ ⠦ ⠧ ⠇ ⠏)
 GCOL=(196 202 208 214 220 226 190 154 118 82 46)
 HG256=(199 163 164 128 129 93 99 63 69 33 39 38 44 43 49)
@@ -3098,21 +3104,27 @@ draw_main() {
     done
     OUT+="${E}$((PH + 4));1H${E}0;38;5;${bc};48;5;${P_BG}m╰${HLINE:0:LIW}┴${HLINE:0:RIW}╯"
     # buttons
-    local b bl="" blen=0 bt
-    for b in "${!BUTTONS[@]}"; do
-        bt=" ${BUTTONS[b]} "
+    local b bl="" blen=0 name ap bgc
+    for ((b = 0; b < BTN_APPLY; b++)); do
+        name=${BUTTONS[b]}
         if [[ $FOCUS == buttons && $b == "$BTN" ]]; then
-            grad_color $((b * 1000 / (${#BUTTONS[@]} - 1)))
-            bl+="${E}0;1;38;5;231;${GC}m$bt${E}0;48;5;${P_BG2}m "
-        elif [[ $b == 2 ]]; then
-            bl+="${E}0;1;38;5;${P_ACC};48;5;237m$bt${E}0;48;5;${P_BG2}m "
+            grad_color $((b * 1000 / (BTN_APPLY - 1)))
+            bl+="${E}0;1;38;5;231;${GC}m ${BTN_ICON[b]} ${E}0;1;4;38;5;226;${GC}m${name:0:1}${E}0;1;38;5;231;${GC}m${name:1} ${E}0;48;5;${P_BG2}m "
         else
-            bl+="${E}0;38;5;${P_TXT};48;5;237m$bt${E}0;48;5;${P_BG2}m "
+            bl+="${E}0;38;5;${P_DIM};48;5;237m ${BTN_ICON[b]} ${E}0;1;38;5;220;48;5;237m${name:0:1}${E}0;38;5;${P_TXT};48;5;237m${name:1} ${E}0;48;5;${P_BG2}m "
         fi
-        blen=$((blen + ${#bt} + 1))
+        blen=$((blen + ${#name} + 5))
     done
-    OUT+="${E}$((LINES - 1));1H${E}0;48;5;${P_BG2}m ${bl}${SPACES:0:COLS-blen-1}"
-    local hint=" ↑↓ move  ←→ fold  ␣ select  ⏎ open  ⇥ buttons  a audit  d dry-run  x apply  p profile  s settings  / find  h levels  ? help  q quit"
+    # Apply: alone at the right edge, orange at rest and red when it has the focus
+    if [[ $FOCUS == buttons && $BTN == "$BTN_APPLY" ]]; then
+        ap="${E}0;1;38;5;231;48;5;196m ▶ ${BUTTONS[BTN_APPLY]} "
+    else
+        ap="${E}0;1;38;5;231;48;5;166m ${BTN_ICON[BTN_APPLY]} ${BUTTONS[BTN_APPLY]} "
+    fi
+    bgc=$((COLS - blen - ${#BUTTONS[BTN_APPLY]} - 6))
+    ((bgc < 0)) && bgc=0
+    OUT+="${E}$((LINES - 1));1H${E}0;48;5;${P_BG2}m ${bl}${SPACES:0:bgc}${ap}${E}0;48;5;${P_BG2}m "
+    local hint=" ↑↓ move  ←→ fold  ␣ select  ⏎ open  ⇥ buttons  / find  l show all levels  A select all failing  N select none"
     if ((msg_on)); then # messages take over the key-hint line, where there is room for the whole text
         fit " ● $MSG" "$COLS"
         OUT+="${E}${LINES};1H${E}0;1;38;5;222;48;5;233m${FIT}"
@@ -3661,6 +3673,7 @@ suggest_ports() {
     local IFS=,
     echo "${out[*]}"
 }
+settings_sig() { echo "$ADMIN_EMAIL|$EXTRA_PORTS|$SSH_GROUP|$UFW_OUTGOING|$ADMIN_USER"; }
 action_apply() {
     count_selected
     ((NSEL)) || { flash "Nothing selected — use Space to select controls"; return; }
@@ -3673,10 +3686,32 @@ action_apply() {
         [[ -n ${C_RISK[i]} ]] && { ((nr < 8)) && risky+=$'\n'"!  ⚠ ${C_ID[i]}  ${C_RISK[i]}"; ((nr++)); }
     done
     ((nr > 8)) && risky+=$'\n'"!    … and $((nr - 8)) more"
-    if ((fw)) && [[ -z $EXTRA_PORTS ]]; then
-        local sug
-        sug=$(suggest_ports)
-        if input_dialog "Firewall ports" "SSH is always allowed. Extra ports to open (e.g. 80/tcp,443/tcp), blank for none:" "$sug"; then
+    local sug=""
+    ((fw)) && [[ -z $EXTRA_PORTS ]] && sug=$(suggest_ports)
+    # Settings never touched: show them once so the defaults are a decision, not an accident.
+    if ((!SETTINGS_REVIEWED && !SETTINGS_TOUCHED)) && [[ $(settings_sig) == "$SETTINGS_SIG0" ]]; then
+        local sb="#Your settings are still the defaults"$'\n'"~The controls you apply will use these. Check them once before going on."$'\n'
+        sb+=$'\n'"Admin e-mail ........... $ADMIN_EMAIL"
+        sb+=$'\n'"Extra firewall ports ... ${EXTRA_PORTS:-none}  (SSH is always allowed)"
+        [[ -n $sug ]] && sb+=$'\n'"!   listening now without a rule: $sug"
+        sb+=$'\n'"SSH allow group ........ $SSH_GROUP"
+        sb+=$'\n'"Firewall outgoing ...... $UFW_OUTGOING"
+        if [[ -n $ADMIN_USER ]]; then sb+=$'\n'"Admin account .......... $ADMIN_USER"
+        else sb+=$'\n'"!Admin account .......... none — SSH group and lock-out checks need one"; fi
+        dialog "Settings check" 215 "$sb" "Cancel|Change settings|Continue" 2
+        case $DLG in
+            2) SETTINGS_REVIEWED=1 ;;
+            1)
+                SETTINGS_REVIEWED=1
+                action_settings
+                sug=""
+                ((fw)) && [[ -z $EXTRA_PORTS ]] && sug=$(suggest_ports) ;;
+            *) draw_main; return ;;
+        esac
+        draw_main
+    fi
+    if [[ -n $sug ]]; then
+        if input_dialog "Firewall ports" "These ports are listening. Open them in the firewall? Edit the list, blank for none:" "$sug"; then
             if valid_ports "$INPUT"; then EXTRA_PORTS=$INPUT; else dialog "Invalid ports" 203 "!'$INPUT' is not a valid port list." "OK"; return; fi
         else
             draw_main; return
@@ -3849,10 +3884,12 @@ help_file() {
   Space                    select / deselect a control (on a section: all failing controls in it)
   Enter                    section: fold/unfold · control: actions menu · button: activate
   Tab / Shift-Tab          move between the control tree and the button bar
-  a  audit again           d  dry run selection        x  apply selection
-  p  change CIS profile    s  settings                 /  find a control
-  h  show / hide controls outside your profile         A  select all failing   N  select none
-  q / Esc                  quit
+  p  change CIS profile    s  settings                 a  audit again
+  d  dry run selection     h  help                     q / Esc  quit
+  /  find a control        l  show / hide controls outside your profile
+  A  select all failing    N  select none
+  Apply has no shortcut key on purpose: Tab to the button bar, move right to Apply, press Enter.
+  The first time you apply with untouched settings, they are shown for a last check.
 
 #Status icons
   ✔ pass   ✘ fail   ◆ review (manual check)   ○ not applicable   ↻ configured, active after reboot
@@ -3939,7 +3976,8 @@ tui_main() {
     default_select
     rebuild_rows
     animate_score 0 "$SCORE"
-    flash "Scan complete · $CNT_FAIL failing controls pre-selected · ? for help"
+    SETTINGS_SIG0=$(settings_sig)
+    flash "Scan complete · $CNT_FAIL failing controls pre-selected · h for help"
     while true; do
         if ((RESIZED)); then RESIZED=0; tui_size; clamp_cursor; printf '%s\e[2J' "$N0"; fi
         draw_main
@@ -3952,7 +3990,7 @@ tui_main() {
                 RIGHT) ((BTN < ${#BUTTONS[@]} - 1)) && ((BTN++)); continue ;;
                 TAB | UP | ESC) FOCUS=tree; continue ;;
                 ENTER | SPACE)
-                    case $BTN in 0) KEY=a ;; 1) KEY=d ;; 2) KEY=x ;; 3) KEY=p ;; 4) KEY=s ;; 5) KEY='?' ;; 6) KEY=q ;; esac ;;
+                    case $BTN in 0) KEY=p ;; 1) KEY=s ;; 2) KEY=a ;; 3) KEY=d ;; 4) KEY=h ;; 5) KEY=q ;; 6) KEY=APPLY ;; esac ;;
             esac
         fi
         case $KEY in
@@ -3977,14 +4015,14 @@ tui_main() {
             TAB | BTAB) FOCUS=buttons ;;
             a) action_audit ;;
             d) action_dry ;;
-            x | F10) action_apply ;;
+            APPLY) action_apply ;; # only from the Apply button: there is no shortcut key on purpose
             p) action_profile ;;
             s) action_settings ;;
             /) action_search ;;
-            h) SHOW_ALL=$((1 - SHOW_ALL)); rebuild_rows; ((SHOW_ALL)) && flash "Showing all levels (dimmed = outside profile)" || flash "Showing your profile only" ;;
+            l) SHOW_ALL=$((1 - SHOW_ALL)); rebuild_rows; ((SHOW_ALL)) && flash "Showing all levels (dimmed = outside profile)" || flash "Showing your profile only" ;;
             A) for ((i = 0; i < NCTL; i++)); do [[ ${C_SEC[i]} != X && ${C_STATUS[i]} == fail ]] && in_profile "$i" && selectable "$i" && C_SEL[i]=1; done; flash "Selected every failing control in the profile" ;;
             N) for ((i = 0; i < NCTL; i++)); do C_SEL[i]=0; done; flash "Selection cleared" ;;
-            '?' | F1) help_file ;;
+            h | '?' | F1) help_file ;;
             q | ESC)
                 dialog "Quit" "$P_ACC" "Leave Mission Control?"$'\n'"~Nothing is changed unless you ran Apply." "Stay|Quit" 1
                 ((DLG == 1)) && break ;;

@@ -49,10 +49,10 @@ Run it with `sudo` from your normal admin account (not a root login) — the scr
 | <kbd>←</kbd> <kbd>→</kbd> | fold / unfold a section |
 | <kbd>Space</kbd> | select a control — on a section header, select all failing controls in it |
 | <kbd>Enter</kbd> | section: fold · control: actions menu (re-check, dry-run or apply just this one) · button: activate |
-| <kbd>Tab</kbd> | jump to the button bar (Audit · Dry run · Apply · Profile · Settings · Help · Quit) |
-| <kbd>a</kbd> <kbd>d</kbd> <kbd>x</kbd> | audit · dry run · apply |
-| <kbd>p</kbd> <kbd>s</kbd> <kbd>/</kbd> <kbd>h</kbd> | profile · settings · find a control · show controls outside your profile |
-| <kbd>?</kbd> <kbd>q</kbd> | help · quit |
+| <kbd>Tab</kbd> | jump to the button bar (Profile · Settings · Audit · Dry run · Help · Quit, and Apply at the far right) |
+| <kbd>p</kbd> <kbd>s</kbd> <kbd>a</kbd> <kbd>d</kbd> <kbd>h</kbd> <kbd>q</kbd> | the highlighted first letter of each button: profile · settings · audit · dry run · help · quit |
+| <kbd>/</kbd> <kbd>l</kbd> | find a control · show controls outside your profile |
+| Apply | no shortcut key on purpose: <kbd>Tab</kbd>, move right to the orange Apply button, <kbd>Enter</kbd>. The first time, untouched settings are shown for a last check before the confirmation. |
 | <kbd>n</kbd> (in a plan or report) | jump to the next control that had a problem |
 
 **Settings → Admin account** lists every account with root rights (UID 0, the `sudo`, `wheel` and `admin` groups, and sudoers rules) and lets you choose which one is your admin account. If a dry run or apply hits a problem, the plan lists the affected controls first, with the reason.
