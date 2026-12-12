@@ -76,6 +76,9 @@ Status icons: ✔ pass · ✘ fail · ◆ review (manual check) · ○ not appli
 --ports LIST      extra UFW ports, e.g. 80/tcp,443/tcp,51820/udp
 --ssh-group NAME  SSH allow-group (default sshusers)
 --admin USER      your non-root admin account (default: the user who ran sudo)
+--log-tuning V    auto (default) | journal=500,days=60,rotate=weekly,keep=8
+--audit-logs V    keep (default, CIS) | rotate | rotate:MB
+--remote-log V    HOST[:PORT][/tcp|udp|tls] | off (default)
 --outgoing P      UFW outgoing policy: allow (default) | deny
 --report FILE     also write the audit / plan to a plain-text file
 --force           allow apply on an unsupported OS or in a container
@@ -83,7 +86,7 @@ Status icons: ✔ pass · ✘ fail · ◆ review (manual check) · ○ not appli
 
 Unattended example: `sudo ./cis_hardening.sh --apply --yes --profile l1-server --controls 3.3,5.1,5.3`
 
-## What it covers (217 controls)
+## What it covers (226 controls)
 
 | Section | Highlights |
 |---|---|
@@ -92,9 +95,31 @@ Unattended example: `sudo ./cis_hardening.sh --apply --yes --profile l1-server -
 | **3 Network** (17) | wireless/Bluetooth, DCCP/TIPC/RDS/SCTP, all CIS network sysctls |
 | **4 Host Firewall** (6) | UFW installed, active, loopback rules, default deny, open-port review |
 | **5 Access Control** (60 + 2FA) | 22 sshd settings (strong ciphers/MACs/KEX detected per OpenSSH version), sudo (`use_pty`, log, timeout), su restriction, pam_faillock, pwquality, pwhistory, `nullok`, yescrypt, login.defs, root and system accounts, TMOUT, umask |
-| **6 Logging & Auditing** (34) | journald, log permissions, auditd with the full CIS rule set (per-CPU syscall filtering, immutable mode), AIDE with audit-tool protection |
+| **6 Logging & Auditing** (34 + 9 extras) | journald, log permissions, auditd with the full CIS rule set (per-CPU syscall filtering, immutable mode), AIDE with audit-tool protection; plus disk-space warnings, log retention sized to the disk and remote logging (see below) |
 | **7 System Maintenance** (16) | account database permissions, world-writable/unowned/SUID review, shadowed and empty passwords, duplicates, home directories and dot files |
 | **X Extras** (12) | the v1 features beyond CIS: Fail2Ban, unattended upgrades, ClamAV, chkrootkit, Lynis, key-only SSH, root lock, IPv6 off, ping off, extra kernel hardening, unused hardware modules — plus **undoing risky v1.0 settings** |
+
+### Disk space, log rotation and remote logging
+
+Logging, auditing, antivirus signatures and package caches all grow under `/var`. A partition that is too small fills up, and with strict auditing a full audit partition stops the system. Section 6 has nine optional extras (marked `+`, not scored) for this:
+
+| Control | What it does |
+|---|---|
+| **6.4.1 – 6.4.7** Disk space | Review-only warnings for `/`, `/var`, `/var/log`, `/var/log/audit`, `/var/tmp`, `/tmp` and `/boot`: too small, on the small side, or nearly full (space or inodes). The audit report ends with a **DISK SPACE** summary, Mission Control shows **⚠ low disk** in the top bar, and Apply warns before you confirm. |
+| **6.4.8** Log retention sized to the disk | Caps the systemd journal by size and age; sets logrotate's schedule, number of copies, compression and a size cap (global options, the syslog files and the sudo log); makes auditd warn at 25 % free space; cleans old package files weekly. |
+| **6.4.9** Logs sent to a remote log server | Forwards a copy of every log message with rsyslog over tcp, udp or tls, with a 256 MB disk queue for when the server is down. Switch it on or off in Settings, then apply. |
+
+Minimum / recommended sizes used for the warnings (guidance from this tool, not CIS values): `/` 4 / 8 GB, `/var` 2 / 8 GB, `/var/log` 1 / 4 GB, `/var/log/audit` 1 / 4 GB, `/var/tmp` and `/tmp` 512 MB / 1 GB, `/boot` 256 / 512 MB. A filesystem that holds several of these needs the sum.
+
+**Settings → Log rotation**
+
+- *Automatic* (default) sizes everything to the partition that holds `/var/log`: for example a 600 MB partition gets a 64 MB journal kept 30 days and 4 weekly copies of each log file; 8 GB or more gets up to 2 GB, 90 days and 12 copies.
+- *Manual* lets you set the journal size limit, days kept, how often log files rotate (daily, weekly, monthly) and how many copies are kept.
+- *Audit logs*: **keep all** is what CIS Level 2 asks, and needs a large partition; **rotate** caps them at a budget you set, which is safer on small disks but makes CIS 6.2.2.1 show as failing.
+
+**Settings → Remote logging** sets on/off, the log server, port and protocol. `tcp` and `udp` are unencrypted; `tls` needs a server certificate for the host name you enter, issued by a CA this machine trusts.
+
+Settings are saved to `/etc/cis-hardening.conf` when you apply and reused on later runs, so a later audit compares the system with what you chose. Command-line options override them for that run.
 
 ### Two-factor login (2FA)
 

@@ -62,6 +62,17 @@ ADMIN_USER=${SUDO_USER:-}
 [[ $ADMIN_USER == root ]] && ADMIN_USER=""
 
 SETTINGS_TOUCHED=0 # 1 once a setting was given on the command line
+# Log retention: automatic values are sized to the disk; manual uses the values below.
+LOG_MODE=auto          # auto | manual
+LOG_JOURNAL_MB=""      # journal size limit
+LOG_DAYS=""            # journal retention
+LOG_FREQ=""            # daily | weekly | monthly
+LOG_KEEP=""            # rotated copies to keep
+AUDIT_LOG_POLICY=keep  # keep (CIS: never delete) | rotate (cap the size)
+AUDIT_LOG_MB=""        # audit log budget when rotating
+# Remote logging
+REMOTE_LOG=off         # off | on
+REMOTE_LOG_HOST="" REMOTE_LOG_PORT=514 REMOTE_LOG_PROTO=tcp
 RUN_ID=""
 RUN_DIR=""
 RUN_LOG=/dev/null
@@ -80,6 +91,7 @@ setup_colors() {
 }
 
 have() { command -v "$1" >/dev/null 2>&1; }
+have_systemd() { [[ -d /run/systemd/system ]]; }
 say() { printf '%s\n' "$*"; }
 warn() { printf '%s⚠  %s%s\n' "$YEL" "$*" "$R" >&2; }
 die() { printf '%s✘  %s%s\n' "$RED" "$1" "$R" >&2; exit "${2:-1}"; } # message [exit code]
@@ -135,7 +147,14 @@ ${BLD}OPTIONS${R}
       --admin USER      your non-root admin account (default: the user who ran sudo);
                         it is kept in the SSH group and guards against lock-out
       --outgoing P      UFW outgoing policy: allow (default) | deny
+      --log-tuning V    log retention for control 6.4.8: auto (default, sized to the disk) or
+                        manual values, e.g. journal=500,days=60,rotate=weekly,keep=8
+                        (journal size in MB; rotate is daily, weekly or monthly)
+      --audit-logs V    keep (default, CIS: never delete) | rotate | rotate:MB (cap the size)
+      --remote-log V    send logs to a log server for control 6.4.9: HOST[:PORT][/tcp|udp|tls],
+                        e.g. logs.example.com:6514/tls — or off (default)
       --report FILE     also write the audit/dry-run report to FILE (plain text)
+      (settings are saved to /etc/cis-hardening.conf on apply and reused on later runs)
       --list            list all controls and exit
       --list-runs       list previous apply runs that can be restored
       --no-color        disable colours in text output
@@ -170,6 +189,9 @@ parse_args() {
             --ports) EXTRA_PORTS=${2:-}; SETTINGS_TOUCHED=1; shift ;;
             --ssh-group) SSH_GROUP=${2:-sshusers}; SETTINGS_TOUCHED=1; shift ;;
             --admin) ADMIN_USER=${2:-}; SETTINGS_TOUCHED=1; shift ;;
+            --log-tuning) parse_log_tuning "${2:-}"; SETTINGS_TOUCHED=1; shift ;;
+            --audit-logs) parse_audit_logs "${2:-}"; SETTINGS_TOUCHED=1; shift ;;
+            --remote-log) parse_remote_log "${2:-}"; SETTINGS_TOUCHED=1; shift ;;
             --outgoing) UFW_OUTGOING=${2:-allow}; SETTINGS_TOUCHED=1; shift ;;
             --report) REPORT_FILE=${2:-}; shift ;;
             --no-color) NO_COLOR=1 ;;
@@ -191,6 +213,97 @@ parse_args() {
     fi
     valid_ports "$EXTRA_PORTS" || die "invalid --ports value '$EXTRA_PORTS'" 2
     [[ $ADMIN_EMAIL == root || $ADMIN_EMAIL =~ ^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$ ]] || die "invalid e-mail '$ADMIN_EMAIL'" 2
+}
+
+# Settings are saved when you apply, and loaded on the next run, so an audit compares the
+# system with what you chose. Command-line options override saved values for that run.
+F_SETTINGS=/etc/cis-hardening.conf
+SETTINGS_SAVED=0
+settings_text() {
+    cat <<EOF
+# Aureum CIS Hardening v2 — settings used by the last apply.
+# Change them in Mission Control (Settings) or with command-line options; they are saved on apply.
+ADMIN_EMAIL=$ADMIN_EMAIL
+EXTRA_PORTS=$EXTRA_PORTS
+SSH_GROUP=$SSH_GROUP
+UFW_OUTGOING=$UFW_OUTGOING
+LOG_MODE=$LOG_MODE
+LOG_JOURNAL_MB=$LOG_JOURNAL_MB
+LOG_DAYS=$LOG_DAYS
+LOG_FREQ=$LOG_FREQ
+LOG_KEEP=$LOG_KEEP
+AUDIT_LOG_POLICY=$AUDIT_LOG_POLICY
+AUDIT_LOG_MB=$AUDIT_LOG_MB
+REMOTE_LOG=$REMOTE_LOG
+REMOTE_LOG_HOST=$REMOTE_LOG_HOST
+REMOTE_LOG_PORT=$REMOTE_LOG_PORT
+REMOTE_LOG_PROTO=$REMOTE_LOG_PROTO
+EOF
+}
+load_saved_settings() { # the file is read as data, never executed; anything invalid is ignored
+    [[ -r $F_SETTINGS ]] || return 0
+    local k v num='^[0-9]{1,6}$'
+    while IFS='=' read -r k v; do
+        case $k in
+            ADMIN_EMAIL) [[ $v == root || $v =~ ^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$ ]] && ADMIN_EMAIL=$v ;;
+            EXTRA_PORTS) valid_ports "$v" && EXTRA_PORTS=$v ;;
+            SSH_GROUP) [[ $v =~ ^[a-z_][a-z0-9_-]*$ ]] && SSH_GROUP=$v ;;
+            UFW_OUTGOING) [[ $v == @(allow|deny) ]] && UFW_OUTGOING=$v ;;
+            LOG_MODE) [[ $v == @(auto|manual) ]] && LOG_MODE=$v ;;
+            LOG_JOURNAL_MB) [[ -z $v || $v =~ $num ]] && LOG_JOURNAL_MB=$v ;;
+            LOG_DAYS) [[ -z $v || $v =~ $num ]] && LOG_DAYS=$v ;;
+            LOG_FREQ) [[ -z $v || $v == @(daily|weekly|monthly) ]] && LOG_FREQ=$v ;;
+            LOG_KEEP) [[ -z $v || $v =~ $num ]] && LOG_KEEP=$v ;;
+            AUDIT_LOG_POLICY) [[ $v == @(keep|rotate) ]] && AUDIT_LOG_POLICY=$v ;;
+            AUDIT_LOG_MB) [[ -z $v || $v =~ $num ]] && AUDIT_LOG_MB=$v ;;
+            REMOTE_LOG) [[ $v == @(on|off) ]] && REMOTE_LOG=$v ;;
+            REMOTE_LOG_HOST) [[ -z $v ]] || valid_host "$v" && REMOTE_LOG_HOST=$v ;;
+            REMOTE_LOG_PORT) [[ $v =~ ^[0-9]{1,5}$ ]] && ((v >= 1 && v <= 65535)) && REMOTE_LOG_PORT=$v ;;
+            REMOTE_LOG_PROTO) [[ $v == @(tcp|udp|tls) ]] && REMOTE_LOG_PROTO=$v ;;
+        esac
+    done <"$F_SETTINGS"
+    [[ $REMOTE_LOG == on && -z $REMOTE_LOG_HOST ]] && REMOTE_LOG=off
+    SETTINGS_SAVED=1
+    return 0
+}
+valid_host() { [[ $1 =~ ^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$ || $1 =~ ^\[?[0-9A-Fa-f:]+:[0-9A-Fa-f:]*\]?$ ]]; }
+
+parse_log_tuning() { # auto | journal=MB,days=N,rotate=FREQ,keep=N
+    local kv k v
+    [[ $1 == auto ]] && { LOG_MODE=auto; return 0; }
+    [[ -n $1 ]] || die "--log-tuning needs a value (see --help)" 2
+    LOG_MODE=manual
+    IFS=',' read -ra _lt <<<"$1"
+    for kv in "${_lt[@]}"; do
+        k=${kv%%=*} v=${kv#*=}
+        case $k in
+            journal) [[ $v =~ ^[0-9]+$ ]] && ((v >= 16 && v <= 102400)) || die "--log-tuning: journal must be 16-102400 (MB)" 2; LOG_JOURNAL_MB=$v ;;
+            days) [[ $v =~ ^[0-9]+$ ]] && ((v >= 1 && v <= 3650)) || die "--log-tuning: days must be 1-3650" 2; LOG_DAYS=$v ;;
+            rotate) [[ $v == @(daily|weekly|monthly) ]] || die "--log-tuning: rotate must be daily, weekly or monthly" 2; LOG_FREQ=$v ;;
+            keep) [[ $v =~ ^[0-9]+$ ]] && ((v >= 1 && v <= 366)) || die "--log-tuning: keep must be 1-366" 2; LOG_KEEP=$v ;;
+            *) die "--log-tuning: unknown key '$k' (use journal, days, rotate, keep)" 2 ;;
+        esac
+    done
+}
+parse_audit_logs() { # keep | rotate | rotate:MB
+    case $1 in
+        keep) AUDIT_LOG_POLICY=keep ;;
+        rotate) AUDIT_LOG_POLICY=rotate ;;
+        rotate:*)
+            local v=${1#rotate:}
+            [[ $v =~ ^[0-9]+$ ]] && ((v >= 16 && v <= 102400)) || die "--audit-logs: size must be 16-102400 (MB)" 2
+            AUDIT_LOG_POLICY=rotate AUDIT_LOG_MB=$v LOG_MODE=manual ;;
+        *) die "--audit-logs must be keep, rotate or rotate:MB" 2 ;;
+    esac
+}
+parse_remote_log() { # off | HOST[:PORT][/PROTO]
+    [[ $1 == off ]] && { REMOTE_LOG=off; return 0; }
+    [[ $1 =~ ^([A-Za-z0-9.-]+|\[[0-9A-Fa-f:]+\])(:([0-9]{1,5}))?(/(tcp|udp|tls))?$ ]] ||
+        die "--remote-log must be HOST[:PORT][/tcp|udp|tls] or off" 2
+    REMOTE_LOG=on REMOTE_LOG_HOST=${BASH_REMATCH[1]} REMOTE_LOG_PROTO=${BASH_REMATCH[5]:-tcp}
+    REMOTE_LOG_PORT=${BASH_REMATCH[3]:-}
+    [[ -n $REMOTE_LOG_PORT ]] || { if [[ $REMOTE_LOG_PROTO == tls ]]; then REMOTE_LOG_PORT=6514; else REMOTE_LOG_PORT=514; fi; }
+    ((REMOTE_LOG_PORT >= 1 && REMOTE_LOG_PORT <= 65535)) || die "--remote-log: port must be 1-65535" 2
 }
 
 valid_ports() { # "80/tcp,443,1000:2000/udp"
@@ -295,6 +408,17 @@ write_file() {
     return 1
 }
 
+# remove_file PATH — backed up first, so --restore brings it back
+remove_file() {
+    local f=$1
+    [[ -e $f ]] || return 0
+    if ((DRY_RUN)); then note "  ✎ would remove $f"; return 0; fi
+    backup_path "$f"
+    if rm -f "$f"; then note "  ✎ removed $f"; logline "removed $f"; return 0; fi
+    note "    ✘ could not remove $f"
+    return 1
+}
+
 # In dry-run, later steps must see the content planned by earlier steps.
 planned_src() {
     if ((DRY_RUN)) && [[ -n $RUN_DIR && -f $RUN_DIR/shadow$1 ]]; then echo "$RUN_DIR/shadow$1"; else echo "$1"; fi
@@ -306,9 +430,26 @@ kv_edit() {
     kv_compute "$@" && write_file "$1" "$KV_NEW"
 }
 kv_compute() { # same args as kv_edit → KV_NEW
-    local f=$1 kre=$2 line=$3 header=${4:-} cur="" src
+    local f=$1 src cur=""
     src=$(planned_src "$f")
     [[ -f $src ]] && cur=$(<"$src")
+    kv_text "$cur" "$2" "$3" "${4:-}"
+}
+# kv_edit_many FILE HEADER "Key=value"... — several keys, one write (the key is the text before = or space)
+kv_edit_many() {
+    local f=$1 header=$2 src cur="" line key
+    shift 2
+    src=$(planned_src "$f")
+    [[ -f $src ]] && cur=$(<"$src")
+    for line in "$@"; do
+        key=${line%%[= ]*}
+        kv_text "$cur" "$key" "$line" "$header"
+        cur=$KV_NEW
+    done
+    write_file "$f" "$cur"
+}
+kv_text() { # current-text KEY_REGEX "NEW LINE" [HEADER] → KV_NEW
+    local cur=$1 kre=$2 line=$3 header=${4:-}
     if [[ -z $cur ]]; then
         KV_NEW=${header:+$header$'\n'}$line
     else
@@ -409,6 +550,7 @@ restore_run() {
     sysctl --system >/dev/null 2>&1
     if sshd -t 2>/dev/null; then systemctl reload ssh 2>/dev/null || systemctl reload sshd 2>/dev/null; fi
     have augenrules && augenrules --load >/dev/null 2>&1
+    grep -q 'rsyslog' "$d/manifest" && systemctl try-restart rsyslog 2>/dev/null
     systemctl restart systemd-journald 2>/dev/null
     have update-grub && [[ -n $(grep -F /etc/default/grub "$d/manifest") ]] && update-grub >/dev/null 2>&1
     say "${GRN}${BLD}Restored $restored item(s).${R} Packages installed or removed by that run are not reverted."
@@ -489,6 +631,8 @@ load_sysctl_cfg() {
 }
 
 load_caches() {
+    fact_step "disk space"
+    load_disk_facts
     fact_step "installed packages"
     load_pkgs
     fact_step "SSH daemon settings"
@@ -2129,6 +2273,396 @@ apply_x_ipv6_off() {
 FIX[ipv6_off]="Disables IPv6 via sysctl and tells UFW not to manage IPv6 rules."
 
 # =================================================================================
+#  Disk space, log retention and remote logging (extras shown in section 6)
+# =================================================================================
+F_LOGROTATE=/etc/logrotate.d/cis-hardening
+F_RSYSLOG_REMOTE=/etc/rsyslog.d/60-cis-remote.conf
+F_APT_CLEAN=/etc/apt/apt.conf.d/60cis-hardening-autoclean
+JOURNALD_FILES="/usr/lib/systemd/journald.conf.d/*.conf /etc/systemd/journald.conf /etc/systemd/journald.conf.d/*.conf"
+
+# ---- disk space ------------------------------------------------------------------
+declare -A DF_TARGET=() DF_SIZE=() DF_AVAIL=() DF_PCENT=() DF_IPCENT=()
+DISK_PATHS=(/ /var /var/log /var/log/audit /var/tmp /tmp /boot)
+# What this tool's logging, auditing and scanning features need, in MB: "minimum recommended".
+# Guidance only — these are not CIS values.
+declare -A DISK_NEED=([/]="4096 8192" [/var]="2048 8192" [/var/log]="1024 4096" [/var/log/audit]="1024 4096"
+    [/var/tmp]="512 1024" [/tmp]="512 1024" [/boot]="256 512")
+
+load_disk_facts() {
+    DF_TARGET=() DF_SIZE=() DF_AVAIL=() DF_PCENT=() DF_IPCENT=()
+    local p t s a pc ipc
+    for p in "${DISK_PATHS[@]}"; do
+        [[ -d $p ]] || continue
+        read -r t s a pc ipc < <(df -B1M --output=target,size,avail,pcent,ipcent "$p" 2>/dev/null | tail -n 1)
+        [[ $s =~ ^[0-9]+$ && $a =~ ^[0-9]+$ ]] || continue
+        pc=${pc%\%} ipc=${ipc%\%}
+        [[ $pc =~ ^[0-9]+$ ]] || pc=0
+        [[ $ipc =~ ^[0-9]+$ ]] || ipc=0 # some filesystems have no inode limit
+        DF_TARGET[$p]=$t DF_SIZE[$p]=$s DF_AVAIL[$p]=$a DF_PCENT[$p]=$pc DF_IPCENT[$p]=$ipc
+    done
+}
+mb_h() { # MB → MBH, e.g. 480M or 3.9G
+    local m=$1
+    if ((m >= 1024)); then MBH="$((m / 1024)).$(((m % 1024) * 10 / 1024))G"; else MBH="${m}M"; fi
+    MBH=${MBH/.0G/G}
+}
+join_dot() { # items... → JD, joined with " · "
+    local IFS=$'\x1f'
+    JD="$*"
+    JD=${JD//$'\x1f'/ · }
+}
+clamp() { # value min max → CL
+    CL=$1
+    ((CL < $2)) && CL=$2
+    ((CL > $3)) && CL=$3
+    return 0
+}
+disk_target() { # path → DT (the filesystem it lives on; an audit log dir that does not exist yet follows /var/log)
+    DT=${DF_TARGET[$1]:-}
+    [[ -z $DT && $1 == /var/log/audit ]] && ((PROFILE_LVL == 2)) && DT=${DF_TARGET[/var/log]:-}
+    return 0
+}
+audit_disk() {
+    local p=$1 t q n1 n2 min=0 rec=0 s a pc ipc holds=() bad=() warn=() tail=""
+    t=${DF_TARGET[$p]:-}
+    if [[ -z $t ]]; then
+        DETAIL="$p does not exist"
+        [[ $p == /var/log/audit ]] && DETAIL="auditd is not installed, so there is no audit log directory yet"
+        return 3
+    fi
+    if [[ $t != "$p" ]]; then DETAIL="not a separate partition — its space is counted under $t"; return 3; fi
+    # a filesystem must have room for everything that lives on it
+    for q in "${DISK_PATHS[@]}"; do
+        disk_target "$q"
+        [[ $DT == "$t" ]] || continue
+        read -r n1 n2 <<<"${DISK_NEED[$q]}"
+        min=$((min + n1)) rec=$((rec + n2))
+        [[ $q != "$p" ]] && holds+=("$q")
+    done
+    s=${DF_SIZE[$p]} a=${DF_AVAIL[$p]} pc=${DF_PCENT[$p]} ipc=${DF_IPCENT[$p]}
+    mb_h "$s"; local hs=$MBH
+    mb_h "$a"; local ha=$MBH
+    if ((s < min)); then mb_h "$min"; bad+=("too small: $hs, needs at least $MBH")
+    elif ((s < rec)); then mb_h "$rec"; warn+=("on the small side: $hs, $MBH recommended"); fi
+    if ((pc >= 95)); then bad+=("$pc% full, only $ha free")
+    elif ((pc >= 85)); then warn+=("$pc% full, $ha free"); fi
+    if ((ipc >= 95)); then bad+=("$ipc% of inodes used")
+    elif ((ipc >= 85)); then warn+=("$ipc% of inodes used"); fi
+    ((${#holds[@]})) && tail=" (also holds ${holds[*]})"
+    disk_target /var/log/audit
+    if [[ $DT == "$t" ]] && ((${#bad[@]} + ${#warn[@]})) && grep -Eqsi '^\s*max_log_file_action\s*=\s*keep_logs' /etc/audit/auditd.conf; then
+        tail+=" — auditd keeps every audit log, and stops the system when this fills up"
+    fi
+    if ((${#bad[@]})); then
+        join_dot "${bad[@]}" "${warn[@]}"
+        DETAIL="$JD$tail"
+        return 1
+    fi
+    if ((${#warn[@]})); then
+        join_dot "${warn[@]}"
+        DETAIL="$JD$tail"
+        return 2
+    fi
+    DETAIL="$hs, $pc% used, $ha free$tail"
+    return 0
+}
+fix_disk() { echo "Review only. Grow the partition or volume, or keep fewer logs: set shorter retention in Settings → Log rotation and apply 6.4.8. The sizes are what this tool's logging, auditing and scanning features need; they are guidance, not CIS values."; }
+
+# Space the selected controls will need, compared with what is free → SPACE_WARN[]
+space_preflight() {
+    SPACE_WARN=()
+    local i need=0 what=() any=0
+    for ((i = 0; i < NCTL; i++)); do
+        ((C_SEL[i])) || continue
+        any=1
+        case ${C_KIND[i]}:${C_ARGS[i]} in
+            fn:clamav) need=$((need + 1024)); what+=("ClamAV signatures") ;;
+            fn:aide_init) need=$((need + 512)); what+=("AIDE database") ;;
+            arule:* | pkg_present:auditd*) ((need < 256)) && need=256 ;;
+        esac
+    done
+    ((any)) && need=$((need + 200)) # packages and their caches
+    if ((any)) && [[ -n ${DF_AVAIL[/var]:-} ]] && ((${DF_AVAIL[/var]} < need)); then
+        mb_h "$need"; local hn=$MBH
+        mb_h "${DF_AVAIL[/var]}"
+        local w=""
+        ((${#what[@]})) && { w=$(IFS=,; echo "${what[*]}"); w=" (${w//,/, })"; }
+        SPACE_WARN+=("/var has $MBH free; this selection needs about $hn$w")
+    fi
+    for ((i = 0; i < NCTL; i++)); do
+        [[ ${C_KIND[i]} == disk && ${C_STATUS[i]} == fail ]] && SPACE_WARN+=("${C_ARGS[i]}: ${C_DETAIL[i]}")
+    done
+    return 0
+}
+
+# ---- log retention ----------------------------------------------------------------
+LP_JOURNAL_MB=0 LP_KEEPFREE_MB=0 LP_JFILE_MB=0 LP_DAYS=0 LP_FREQ=weekly LP_KEEP=0 LP_MAXSIZE_MB=0
+LP_AUDIT_MB=0 LP_AUDIT_FILE_MB=0 LP_AUDIT_NUM=0 LP_FS_MB=0
+log_plan() { # effective retention values → LP_*  (automatic values are sized to the disk)
+    local fs=${DF_SIZE[/var/log]:-${DF_SIZE[/]:-10240}} tier=0 afs budget
+    LP_FS_MB=$fs
+    ((fs >= 2048)) && tier=1
+    ((fs >= 8192)) && tier=2
+    local days=(30 60 90) keep=(4 8 12)
+    clamp $((fs / 10)) 64 2048; LP_JOURNAL_MB=$CL
+    LP_DAYS=${days[tier]} LP_FREQ=weekly LP_KEEP=${keep[tier]}
+    if [[ ${DF_TARGET[/var/log/audit]:-} == /var/log/audit ]]; then
+        budget=$((${DF_SIZE[/var/log/audit]} / 2)) # its own partition: use half of it
+    else
+        clamp $((fs / 20)) 64 2048; budget=$CL
+    fi
+    if [[ $LOG_MODE == manual ]]; then
+        [[ -n $LOG_JOURNAL_MB ]] && LP_JOURNAL_MB=$LOG_JOURNAL_MB
+        [[ -n $LOG_DAYS ]] && LP_DAYS=$LOG_DAYS
+        [[ -n $LOG_FREQ ]] && LP_FREQ=$LOG_FREQ
+        [[ -n $LOG_KEEP ]] && LP_KEEP=$LOG_KEEP
+        [[ -n $AUDIT_LOG_MB ]] && budget=$AUDIT_LOG_MB
+    fi
+    clamp $((fs * 15 / 100)) 64 2048; LP_KEEPFREE_MB=$CL
+    clamp $((LP_JOURNAL_MB / 8)) 8 128; LP_JFILE_MB=$CL
+    clamp $((fs / 100)) 10 100; LP_MAXSIZE_MB=$CL
+    LP_AUDIT_MB=$budget
+    clamp $((budget / 8)) 8 64; LP_AUDIT_FILE_MB=$CL
+    clamp $((budget / LP_AUDIT_FILE_MB)) 2 99; LP_AUDIT_NUM=$CL
+}
+log_plan_summary() { # → LPS (one line)
+    log_plan
+    mb_h "$LP_JOURNAL_MB"
+    LPS="journal $MBH / $LP_DAYS days · log files $LP_FREQ ×$LP_KEEP"
+    LPS_SHORT=$LPS
+    if [[ $AUDIT_LOG_POLICY == rotate ]]; then mb_h "$LP_AUDIT_MB"; LPS+=" · audit logs $MBH cap"; else LPS+=" · audit logs all kept"; fi
+}
+journald_wanted() { # → lines "Key=value"
+    printf '%s\n' "SystemMaxUse=${LP_JOURNAL_MB}M" "SystemKeepFree=${LP_KEEPFREE_MB}M" "SystemMaxFileSize=${LP_JFILE_MB}M" \
+        "MaxRetentionSec=${LP_DAYS}day" "MaxFileSec=1week"
+}
+logrotate_dropin() {
+    cat <<EOF
+$MANAGED_HDR
+# The sudo log (CIS 5.2.3) has no rotation of its own.
+/var/log/sudo.log {
+    $LP_FREQ
+    rotate $LP_KEEP
+    maxsize ${LP_MAXSIZE_MB}M
+    compress
+    delaycompress
+    missingok
+    notifempty
+    create 0600 root root
+}
+EOF
+}
+logrotate_global_now() { # → LR_FREQ LR_ROTATE LR_COMPRESS LR_MAXSIZE (global options of /etc/logrotate.conf)
+    LR_FREQ="" LR_ROTATE="" LR_COMPRESS=no LR_MAXSIZE=""
+    [[ -r /etc/logrotate.conf ]] || return 1
+    read -r LR_FREQ LR_ROTATE LR_COMPRESS LR_MAXSIZE < <(awk '
+        { line = $0; sub(/#.*/, "", line)
+          if (depth == 0) {
+              if (line ~ /^[[:space:]]*(daily|weekly|monthly|yearly)[[:space:]]*$/) { gsub(/[[:space:]]/, "", line); f = line }
+              else if (line ~ /^[[:space:]]*rotate[[:space:]]+[0-9]+/) { split(line, a, " "); r = a[2] }
+              else if (line ~ /^[[:space:]]*compress[[:space:]]*$/) c = "yes"
+              else if (line ~ /^[[:space:]]*maxsize[[:space:]]/) { split(line, a, " "); m = a[2] }
+          }
+          n = gsub(/\{/, "{", line); k = gsub(/\}/, "}", line); depth += n - k; if (depth < 0) depth = 0 }
+        END { print (f == "" ? "-" : f), (r == "" ? "-" : r), (c == "" ? "no" : c), (m == "" ? "-" : m) }' /etc/logrotate.conf)
+}
+logrotate_global_edit() { # current-text → new text with our global options set before the first include/log entry
+    awk -v f="$LP_FREQ" -v r="$LP_KEEP" -v m="$LP_MAXSIZE_MB" '
+        function missing() {
+            if (!df) { print f; df = 1 }
+            if (!dr) { print "rotate " r; dr = 1 }
+            if (!dc) { print "compress"; dc = 1 }
+            if (!dd) { print "delaycompress"; dd = 1 }
+            if (!dm) { print "maxsize " m "M"; dm = 1 }
+            ins = 1
+        }
+        { line = $0
+          if (depth == 0 && !ins) {
+              if (line ~ /^[[:space:]]*(daily|weekly|monthly|yearly)[[:space:]]*$/) { if (!df) { print f; df = 1 }; next }
+              if (line ~ /^[[:space:]]*rotate[[:space:]]+[0-9]+/) { if (!dr) { print "rotate " r; dr = 1 }; next }
+              if (line ~ /^[[:space:]]*#?[[:space:]]*compress[[:space:]]*$/) { if (!dc) { print "compress"; dc = 1 }; next }
+              if (line ~ /^[[:space:]]*#?[[:space:]]*delaycompress[[:space:]]*$/) { if (!dd) { print "delaycompress"; dd = 1 }; next }
+              if (line ~ /^[[:space:]]*maxsize[[:space:]]/) { if (!dm) { print "maxsize " m "M"; dm = 1 }; next }
+              if (line ~ /^[[:space:]]*include[[:space:]]/ || line ~ /^[[:space:]]*["\/]/ || line ~ /\{/) missing()
+          }
+          t = line; sub(/#.*/, "", t)
+          n = gsub(/\{/, "{", t); k = gsub(/\}/, "}", t); depth += n - k; if (depth < 0) depth = 0
+          print line }
+        END { if (!ins) missing() }' <<<"$1"
+}
+logrotate_block_edit() { # text of a logrotate.d file → same file with our frequency, count and size cap
+    local hasmax=0
+    grep -Eq '^[[:space:]]*maxsize[[:space:]]' <<<"$1" && hasmax=1
+    awk -v f="$LP_FREQ" -v r="$LP_KEEP" -v m="$LP_MAXSIZE_MB" -v hasmax="$hasmax" '
+        /^[[:space:]]*(daily|weekly|monthly|yearly)[[:space:]]*$/ { match($0, /^[[:space:]]*/); print substr($0, 1, RLENGTH) f; next }
+        /^[[:space:]]*rotate[[:space:]]+[0-9]+/ { match($0, /^[[:space:]]*/); ind = substr($0, 1, RLENGTH); print ind "rotate " r
+            if (!hasmax) print ind "maxsize " m "M"; next }
+        /^[[:space:]]*maxsize[[:space:]]/ { match($0, /^[[:space:]]*/); print substr($0, 1, RLENGTH) "maxsize " m "M"; next }
+        { print }' <<<"$1"
+}
+audit_x_log_tuned() {
+    log_plan
+    local bad=() k v line
+    # journald
+    while IFS= read -r line; do
+        k=${line%%=*} v=${line#*=}
+        # shellcheck disable=SC2086
+        kv_effective "$k" $JOURNALD_FILES
+        if [[ $KV_VAL != "$v" ]]; then
+            case $k in
+                SystemMaxUse) if ((KV_SET)); then bad+=("journal limit $KV_VAL, wanted $v"); else bad+=("journal has no size limit"); fi ;;
+                MaxRetentionSec) if ((KV_SET)); then bad+=("journal kept $KV_VAL, wanted $v"); else bad+=("journal has no age limit"); fi ;;
+            esac
+        fi
+    done < <(journald_wanted)
+    # logrotate
+    if ! pkg_installed logrotate; then
+        bad+=("logrotate not installed")
+    else
+        logrotate_global_now
+        if [[ $LR_FREQ != "$LP_FREQ" || $LR_ROTATE != "$LP_KEEP" || $LR_COMPRESS != yes || $LR_MAXSIZE != "${LP_MAXSIZE_MB}M" ]]; then
+            local cz="uncompressed"
+            [[ $LR_COMPRESS == yes ]] && cz="compressed"
+            bad+=("log files rotate ${LR_FREQ/-/?} ×${LR_ROTATE/-/?}, $cz; wanted $LP_FREQ ×$LP_KEEP, compressed, ${LP_MAXSIZE_MB}M cap")
+        fi
+        if [[ ! -f $F_LOGROTATE ]]; then bad+=("sudo log is never rotated")
+        elif [[ $(<"$F_LOGROTATE") != "$(logrotate_dropin)" ]]; then bad+=("sudo log uses a different schedule"); fi
+        if [[ -f /etc/logrotate.d/rsyslog ]]; then
+            line=$(<"/etc/logrotate.d/rsyslog")
+            [[ $(logrotate_block_edit "$line") == "$line" ]] || bad+=("syslog files use their own schedule")
+        fi
+    fi
+    # auditd
+    if [[ -f /etc/audit/auditd.conf ]]; then
+        kv_effective space_left /etc/audit/auditd.conf
+        [[ $KV_VAL == "25%" ]] || bad+=("audit low-space warning at ${KV_VAL:-default}, wanted 25%")
+        if [[ $AUDIT_LOG_POLICY == rotate ]]; then
+            kv_effective max_log_file_action /etc/audit/auditd.conf; local act=${KV_VAL,,}
+            kv_effective num_logs /etc/audit/auditd.conf; local num=$KV_VAL
+            kv_effective max_log_file /etc/audit/auditd.conf
+            [[ $act == rotate && $num == "$LP_AUDIT_NUM" && $KV_VAL == "$LP_AUDIT_FILE_MB" ]] ||
+                bad+=("audit logs: $act, ${num:-?} files of ${KV_VAL:-?}M; wanted rotate, $LP_AUDIT_NUM × ${LP_AUDIT_FILE_MB}M")
+        fi
+    fi
+    [[ -f $F_APT_CLEAN ]] || bad+=("old package files are never cleaned up")
+    if ((${#bad[@]})); then
+        join_dot "${bad[@]}"
+        DETAIL=$JD
+        return 1
+    fi
+    log_plan_summary
+    DETAIL="$LPS ($LOG_MODE)"
+    return 0
+}
+apply_x_log_tuned() {
+    log_plan
+    local cur jl=() al=()
+    apt_install logrotate || return 1
+    mapfile -t jl < <(journald_wanted)
+    kv_edit_many "$F_JOURNALD" "$MANAGED_HDR"$'\n'"[Journal]" "${jl[@]}" || return 1
+    flag journald
+    if [[ -f $(planned_src /etc/logrotate.conf) ]]; then
+        cur=$(<"$(planned_src /etc/logrotate.conf)")
+        write_file /etc/logrotate.conf "$(logrotate_global_edit "$cur")" || return 1
+    fi
+    if [[ -f /etc/logrotate.d/rsyslog ]]; then
+        cur=$(<"$(planned_src /etc/logrotate.d/rsyslog)")
+        write_file /etc/logrotate.d/rsyslog "$(logrotate_block_edit "$cur")" || return 1
+    fi
+    write_file "$F_LOGROTATE" "$(logrotate_dropin)" 0644 || return 1
+    if ((!DRY_RUN)) && have logrotate && ! logrotate -d /etc/logrotate.conf >/dev/null 2>&1; then
+        note "  ✘ logrotate rejected the new settings — rolled back"
+        restore_from_run /etc/logrotate.conf
+        restore_from_run /etc/logrotate.d/rsyslog
+        restore_from_run "$F_LOGROTATE"
+        return 1
+    fi
+    if [[ -f /etc/audit/auditd.conf ]] || pkg_installed auditd; then
+        al=("space_left = 25%" "admin_space_left = 10%")
+        [[ $AUDIT_LOG_POLICY == rotate ]] && al+=("max_log_file_action = rotate" "num_logs = $LP_AUDIT_NUM" "max_log_file = $LP_AUDIT_FILE_MB")
+        kv_edit_many /etc/audit/auditd.conf "" "${al[@]}" || return 1
+        [[ $AUDIT_LOG_POLICY == rotate ]] && note "  ℹ audit logs will rotate; CIS 6.2.2.1 asks to keep them all, so that control will show as failing"
+        flag auditd
+    fi
+    write_file "$F_APT_CLEAN" "// $MANAGED_HDR
+// Delete downloaded package files that can no longer be installed, once a week.
+APT::Periodic::AutocleanInterval \"7\";" 0644
+}
+FIX[log_tuned]="Caps the systemd journal by size and age, sets logrotate's schedule, count, compression and size cap (global options, the syslog files and the sudo log), makes auditd warn at 25% free space, and cleans old package files weekly. Values come from Settings → Log rotation: automatic sizes them to your disk, manual uses yours."
+
+# ---- remote logging ------------------------------------------------------------------
+remote_target() { echo "$REMOTE_LOG_HOST:$REMOTE_LOG_PORT ($REMOTE_LOG_PROTO)"; }
+remote_conf() {
+    local proto=$REMOTE_LOG_PROTO extra="" host=${REMOTE_LOG_HOST#[} queue
+    host=${host%]}
+    queue='
+    action.resumeRetryCount="-1"
+    queue.type="LinkedList" queue.filename="cis_remote" queue.maxDiskSpace="256m" queue.saveOnShutdown="on"'
+    case $REMOTE_LOG_PROTO in
+        udp) queue="" ;;
+        tls)
+            proto=tcp
+            extra='
+    StreamDriver="gtls" StreamDriverMode="1" StreamDriverAuthMode="x509/name"
+    StreamDriverPermittedPeers="'$host'" StreamDriver.CAFile="/etc/ssl/certs/ca-certificates.crt"'
+            ;;
+    esac
+    cat <<EOF
+$MANAGED_HDR
+# Send a copy of every log message to the remote log server ($REMOTE_LOG_PROTO).
+# If the server cannot be reached, up to 256 MB is queued on disk and sent later.
+*.* action(type="omfwd" target="$host" port="$REMOTE_LOG_PORT" protocol="$proto"$queue$extra)
+EOF
+}
+audit_x_remote_log() {
+    if [[ $REMOTE_LOG != on ]]; then
+        if [[ -f $F_RSYSLOG_REMOTE ]]; then
+            DETAIL="still sending logs to $(grep -oE 'target="[^"]+" port="[^"]+"' "$F_RSYSLOG_REMOTE" | tr -d '"' | sed 's/target=//; s/ port=/:/') — apply to switch it off"
+            return 1
+        fi
+        DETAIL="off — switch it on in Settings → Remote logging"
+        return 3
+    fi
+    pkg_installed rsyslog || { DETAIL="rsyslog is not installed"; return 1; }
+    [[ $REMOTE_LOG_PROTO != tls ]] || pkg_installed rsyslog-gnutls || { DETAIL="rsyslog-gnutls (TLS support) is not installed"; return 1; }
+    if [[ ! -f $F_RSYSLOG_REMOTE ]]; then DETAIL="not sending logs to $(remote_target) yet"; return 1; fi
+    [[ $(<"$F_RSYSLOG_REMOTE") == "$(remote_conf)" ]] || { DETAIL="forwarding is set up differently from your settings ($(remote_target))"; return 1; }
+    # shellcheck disable=SC2086
+    kv_effective ForwardToSyslog $JOURNALD_FILES
+    [[ ${KV_VAL,,} == yes ]] || { DETAIL="the journal is not passed on to rsyslog"; return 1; }
+    if have_systemd && ! systemctl is-active --quiet rsyslog; then DETAIL="rsyslog is not running"; return 1; fi
+    DETAIL="sending logs to $(remote_target)"
+    return 0
+}
+apply_x_remote_log() {
+    if [[ $REMOTE_LOG != on ]]; then
+        remove_file "$F_RSYSLOG_REMOTE" || return 1
+        flag rsyslog
+        return 0
+    fi
+    if ! valid_host "$REMOTE_LOG_HOST"; then note "  ✘ no log server set — choose one in Settings → Remote logging"; return 1; fi
+    apt_install rsyslog || return 1
+    if [[ $REMOTE_LOG_PROTO == tls ]]; then apt_install rsyslog-gnutls ca-certificates || return 1; fi
+    write_file "$F_RSYSLOG_REMOTE" "$(remote_conf)" 0644 || return 1
+    kv_edit "$F_JOURNALD" ForwardToSyslog "ForwardToSyslog=yes" "$MANAGED_HDR"$'\n'"[Journal]" || return 1
+    flag journald
+    if ((!DRY_RUN)) && have rsyslogd && ! rsyslogd -N1 >>"$RUN_LOG" 2>&1; then
+        note "  ✘ rsyslog rejected the forwarding rule — rolled back"
+        restore_from_run "$F_RSYSLOG_REMOTE"
+        return 1
+    fi
+    # an outgoing-deny firewall must let the logs out
+    if pkg_installed ufw && { [[ $UFW_OUTGOING == deny ]] || grep -Eqs '^DEFAULT_OUTPUT_POLICY="(DROP|REJECT)"' /etc/default/ufw; }; then
+        local p=$REMOTE_LOG_PROTO
+        [[ $p == tls ]] && p=tcp
+        do_cmd "allow logs out to port $REMOTE_LOG_PORT/$p" ufw allow out "$REMOTE_LOG_PORT/$p" comment 'remote logging (cis-hardening)'
+    fi
+    [[ $REMOTE_LOG_PROTO == tls ]] || note "  ℹ $REMOTE_LOG_PROTO sends logs unencrypted — use it only on a trusted network, or choose tls"
+    flag rsyslog
+}
+FIX[remote_log]="On: installs rsyslog, adds a forwarding rule in $F_RSYSLOG_REMOTE (with a 256 MB disk queue for when the server is down), passes the journal to rsyslog and restarts it. Off: removes the rule. The server, port and protocol come from Settings → Remote logging."
+
+# =================================================================================
 #  Control registry
 #  reg ID SECTION LEVEL PROFILES KIND ARGS "TITLE" "RISK" "DESCRIPTION"
 #    LEVEL    1 | 2 | S1W2 (L1 on servers, L2 on workstations) | S2W1
@@ -2373,6 +2907,17 @@ reg 6.3.2 6 1 SW fn aide_init "AIDE installed with a baseline" "Initial scan tak
 phase 9
 reg 6.3.3 6 1 SW fn aide_cron "File integrity checked daily" "" "The baseline is only useful if it is compared regularly."
 phase 9
+local DSK="Optional extra, not a CIS control. Logging, auditing, antivirus signatures and package caches all live under /var and grow over time. A partition that is too small fills up, and a full disk stops services — with strict auditing it stops the whole system. Sizes shown are what this tool's features need."
+reg 6.4.1 6 E SW disk "/" "Disk space: / (root)" "" "$DSK"
+reg 6.4.2 6 E SW disk "/var" "Disk space: /var" "" "$DSK"
+reg 6.4.3 6 E SW disk "/var/log" "Disk space: /var/log" "" "$DSK"
+reg 6.4.4 6 E SW disk "/var/log/audit" "Disk space: /var/log/audit" "" "$DSK"
+reg 6.4.5 6 E SW disk "/var/tmp" "Disk space: /var/tmp" "" "$DSK"
+reg 6.4.6 6 E SW disk "/tmp" "Disk space: /tmp" "" "$DSK"
+reg 6.4.7 6 E SW disk "/boot" "Disk space: /boot" "" "$DSK Kernel updates and initramfs rebuilds need free room in /boot."
+reg 6.4.8 6 E SW fn log_tuned "Log retention sized to the disk" "Older logs are deleted sooner" "Optional extra, not a CIS control. Keeps logs from filling the disk: the journal gets a size and age limit, rotated log files are compressed and capped, audit logs warn early when space runs low, and old package files are cleaned up. Automatic mode picks values from the size of the log partition; switch to manual in Settings → Log rotation to set your own."
+phase 8
+reg 6.4.9 6 E SW fn remote_log "Logs sent to a remote log server" "Needs a reachable log server" "Optional extra. A copy of every log message goes to a central log server, so an attacker who gets root here cannot erase the evidence, and the logs survive a full or failed disk. Switch it on or off and set the server in Settings → Remote logging, then apply this control."
 
 # ── 7 System Maintenance ─────────────────────────────────────────────────────────
 local PF="Account databases must not be writable (or, for shadow files, readable) by ordinary users."
@@ -2426,6 +2971,7 @@ selectable() {
     case ${C_KIND[i]} in
         fn) declare -F "apply_x_${C_ARGS[i]}" >/dev/null ;;
         mount) [[ ${C_STATUS[i]} == fail ]] ;; # not a separate partition → needs repartitioning
+        disk) return 1 ;; # a warning to act on, nothing this tool can change
         *) [[ ${C_STATUS[i]} != na ]] ;;
     esac
 }
@@ -2445,6 +2991,7 @@ NCTL=0
 REBOOT_NEEDED=0
 SCORE=0 SCORE_BEFORE=-1
 CNT_PASS=0 CNT_FAIL=0 CNT_MAN=0 CNT_NA=0 CNT_PEND=0
+DISK_LOW=()
 
 audit_one() {
     local i=$1 rc
@@ -2457,6 +3004,11 @@ audit_one() {
     esac
     # forwarding enabled usually means a container host / router on purpose
     [[ ${C_ID[i]} == 3.3.1 && $rc == 1 ]] && INUSE=1
+    # you chose to rotate audit logs: the CIS "keep all" control is left alone
+    if [[ ${C_ID[i]} == 6.2.2.1 && $rc == 1 && $AUDIT_LOG_POLICY == rotate ]]; then
+        INUSE=1
+        DETAIL+=" — your Log rotation setting rotates audit logs instead"
+    fi
     case $rc in
         0) C_STATUS[i]=pass ;; 1) C_STATUS[i]=fail ;; 3) C_STATUS[i]=na ;; 4) C_STATUS[i]=pend ;; *) C_STATUS[i]=manual ;;
     esac
@@ -2481,6 +3033,11 @@ compute_score() {
         case ${C_STATUS[i]} in
             pass) ((CNT_PASS++)) ;; fail) ((CNT_FAIL++)) ;; manual) ((CNT_MAN++)) ;; na) ((CNT_NA++)) ;; pend) ((CNT_PEND++)) ;;
         esac
+    done
+    # partitions that are too small or nearly full (shown permanently in Mission Control)
+    DISK_LOW=()
+    for ((i = 0; i < NCTL; i++)); do
+        [[ ${C_KIND[i]} == disk && ${C_STATUS[i]} == fail ]] && DISK_LOW+=("${C_ARGS[i]}")
     done
     local t=$((CNT_PASS + CNT_FAIL + CNT_PEND))
     if ((t)); then SCORE=$(((CNT_PASS + CNT_PEND) * 100 / t)); else SCORE=0; fi
@@ -2564,6 +3121,7 @@ finalize_run() {
     PLAN_FILE=$RUN_DIR/plan/9999.txt
     : >"$PLAN_FILE"
     note "▶ Activate changes"
+    ((DRY_RUN)) || write_file "$F_SETTINGS" "$(settings_text)" 0600
     if flagged initramfs && have update-initramfs; then do_cmd "rebuild initramfs" update-initramfs -u; REBOOT_NEEDED=1; fi
     if flagged grub && have update-grub; then
         do_cmd "regenerate GRUB config" update-grub
@@ -2591,7 +3149,17 @@ finalize_run() {
         do_cmd "reload auditd configuration" sh -c 'auditctl --signal reload 2>/dev/null || service auditd reload'
     fi
     flagged journald && do_cmd "restart journald" systemctl restart systemd-journald
-    flagged sshd || flagged auditd || flagged journald || flagged grub || flagged initramfs || note "  = nothing to reload"
+    if flagged rsyslog; then
+        if have_systemd; then
+            if pkg_installed rsyslog || ((DRY_RUN)); then
+                do_cmd "enable rsyslog" systemctl enable rsyslog
+                do_cmd "restart rsyslog" systemctl restart rsyslog
+            fi
+        else
+            note "  ⚠ systemd is not running here — restart rsyslog yourself to pick up the change"
+        fi
+    fi
+    flagged sshd || flagged auditd || flagged journald || flagged rsyslog || flagged grub || flagged initramfs || note "  = nothing to reload"
     ((REBOOT_NEEDED)) && note "  ↻ reboot required to finish (kernel modules / boot parameters)"
     return 0
 }
@@ -2637,12 +3205,36 @@ print_audit_report() {
         is_extra "$i" && lv="+ "
         fit "${C_TITLE[i]}" 56
         printf '  %s  %-10s %s %s%s%s\n' "$SB" "${C_ID[i]}" "$FIT" "$GRY" "$lv" "$R"
-        [[ ${C_STATUS[i]} != pass && -n ${C_DETAIL[i]} ]] && printf '             %s↳ %.110s%s\n' "$GRY" "${C_DETAIL[i]}" "$R"
+        # passing checks stay on one line, except extras inside a CIS section: their detail is the information
+        if [[ -n ${C_DETAIL[i]} ]] && { [[ ${C_STATUS[i]} != pass ]] || { is_extra "$i" && [[ $s != X ]]; }; }; then
+            local dl lead="↳"
+            wrap "${C_DETAIL[i]}" 104
+            for dl in "${WRAP[@]:0:4}"; do
+                printf '             %s%s %s%s\n' "$GRY" "$lead" "$dl" "$R"
+                lead=" "
+            done
+        fi
     done
     compute_score
     say ""
     say "  ${BLD}SCORE${R}  $(text_gauge "$SCORE" 40) ${BLD}$SCORE%${R}   ${GRN}✔ $CNT_PASS${R}  ${RED}✘ $CNT_FAIL${R}  ${YEL}◆ $CNT_MAN review${R}  ${CYN}↻ $CNT_PEND reboot${R}  ${GRY}○ $CNT_NA n/a${R}"
     say "  ${GRY}Score = passing ÷ automatable checks in your profile (Extras excluded). Not a CIS-CAT certification.${R}"
+    local dn=0 dw=0
+    for ((i = 0; i < NCTL; i++)); do
+        [[ ${C_KIND[i]} == disk ]] || continue
+        [[ ${C_STATUS[i]} == fail ]] && ((dn++))
+        [[ ${C_STATUS[i]} == manual ]] && ((dw++))
+    done
+    if ((dn + dw)); then
+        say ""
+        say "  ${YEL}${BLD}⚠ DISK SPACE${R}  ${RED}$dn too small or nearly full${R} · ${YEL}$dw on the small side${R}"
+        for ((i = 0; i < NCTL; i++)); do
+            [[ ${C_KIND[i]} == disk && ${C_STATUS[i]} == @(fail|manual) ]] || continue
+            status_badge "${C_STATUS[i]}"
+            printf '  %s  %-16s %s\n' "$SB" "${C_ARGS[i]}" "${C_DETAIL[i]}"
+        done
+        say "  ${GRY}Logs, audit records and caches grow under /var. Keep fewer of them with control 6.4.8, or grow the partition.${R}"
+    fi
     say ""
 }
 colorize_plan() {
@@ -2704,6 +3296,12 @@ cli_dry_run() {
     say ""
     say "  ${BLD}$((NSEL - PLAN_PROBLEMS)) control(s) would be applied.${R} Run with ${CYN}--apply${R} (same options) to make these changes."
     ((PLAN_PROBLEMS)) && say "  ${RED}${BLD}$PLAN_PROBLEMS control(s) have problems${R} — they are listed first, under PROBLEMS, with the reason."
+    space_preflight
+    if ((${#SPACE_WARN[@]})); then
+        local w
+        say "  ${RED}${BLD}Disk space:${R}"
+        for w in "${SPACE_WARN[@]}"; do say "    ${RED}⚠${R} $w"; done
+    fi
     [[ -n $REPORT_FILE ]] && cp "$RUN_DIR/report.txt" "$REPORT_FILE"
     rm -rf "$RUN_DIR"
     return 3
@@ -2724,8 +3322,17 @@ cli_apply() {
     for ((i = 0; i < NCTL; i++)); do ((C_SEL[i])) && [[ -n ${C_RISK[i]} ]] && risky+=("${C_ID[i]} ${C_TITLE[i]} — ${C_RISK[i]}"); done
     text_header "apply"
     say "  ${BLD}$NSEL control(s) selected.${R}"
-    ((${#risky[@]})) && { say "  ${YEL}Review these first:${R}"; printf '    %s⚠%s %s\n' "$YEL" "$R" "${risky[@]}"; }
+    local w
+    if ((${#risky[@]})); then
+        say "  ${YEL}Review these first:${R}"
+        for w in "${risky[@]}"; do say "    ${YEL}⚠${R} $w"; done
+    fi
     [[ -n ${SSH_CONNECTION:-} ]] && say "  ${YEL}You are connected over SSH — keep this session open until you have tested a new login.${R}"
+    space_preflight
+    if ((${#SPACE_WARN[@]})); then
+        say "  ${RED}${BLD}Disk space:${R}"
+        for w in "${SPACE_WARN[@]}"; do say "    ${RED}⚠${R} $w"; done
+    fi
     if ((!ASSUME_YES)); then
         read -rp "  Proceed? [y/N] " ans
         [[ $ans == [yY]* ]] || { say "  Cancelled."; return 1; }
@@ -3157,8 +3764,15 @@ draw_main() {
     tui_gauge "$SCORE_SHOWN" "$gw"
     local info_plain=" PROFILE ◂ $prof ▸   │  ■ $NSEL selected  │  SCORE " info2=" $SCORE_SHOWN%  │  ✔ $CNT_PASS  ✘ $CNT_FAIL  ◆ $CNT_MAN  ↻ $CNT_PEND "
     local used=$((${#info_plain} + gw + ${#info2}))
-    local msg=${SPACES:0:COLS-used} msg_on=0
+    local msg=${SPACES:0:COLS-used} msg_on=0 dl=""
     ((COLS - used < 0)) && msg=""
+    if ((${#DISK_LOW[@]})) && ((COLS - used >= 14)); then
+        dl=" ⚠ low disk: ${DISK_LOW[0]}"
+        ((${#DISK_LOW[@]} > 1)) && dl+=" +$((${#DISK_LOW[@]} - 1))"
+        ((${#dl} > COLS - used)) && dl=" ⚠ low disk ×${#DISK_LOW[@]}" # narrow terminal: just the count
+        fit "$dl" $((COLS - used))
+        msg="${E}0;1;38;5;203;48;5;${P_BG2}m$FIT"
+    fi
     [[ -n $MSG ]] && ((SECONDS - MSG_T < 6)) && msg_on=1
     OUT+="${E}2;1H${E}0;38;5;${P_DIM};48;5;${P_BG2}m PROFILE ${E}0;1;38;5;${P_ACC};48;5;${P_BG2}m◂ $prof ▸${E}0;38;5;240;48;5;${P_BG2}m   │  ${E}0;38;5;${P_ACC};48;5;${P_BG2}m■ ${E}0;1;38;5;231;48;5;${P_BG2}m$NSEL${E}0;38;5;${P_DIM};48;5;${P_BG2}m selected  ${E}0;38;5;240;48;5;${P_BG2}m│  ${E}0;38;5;${P_DIM};48;5;${P_BG2}mSCORE $GAUGE${E}0;1;38;5;231;48;5;${P_BG2}m $SCORE_SHOWN%${E}0;38;5;240;48;5;${P_BG2}m  │  ${E}0;38;5;84;48;5;${P_BG2}m✔ $CNT_PASS  ${E}0;38;5;203;48;5;${P_BG2}m✘ $CNT_FAIL  ${E}0;38;5;221;48;5;${P_BG2}m◆ $CNT_MAN  ${E}0;38;5;87;48;5;${P_BG2}m↻ $CNT_PEND ${E}0;38;5;222;48;5;${P_BG2}m$msg"
     # borders
@@ -3724,6 +4338,12 @@ run_ui() { # mode (apply|dry) — runs SEL_ORDER
 run_tick() { draw_run; sleep 0.05; }
 
 # ---- actions ---------------------------------------------------------------------------
+disk_flash() { # low disk space is worth more than the usual status line
+    ((${#DISK_LOW[@]})) || return 0
+    local IFS=,
+    flash "⚠ Low disk space: ${DISK_LOW[*]} — see Disk space under 6 Logging & Auditing (press / and type 6.4)"
+    MSG=${MSG//,/, }
+}
 action_audit() {
     local before=$SCORE
     tui_scan
@@ -3731,6 +4351,7 @@ action_audit() {
     rebuild_rows
     animate_score "$before" "$SCORE"
     flash "Audit complete · $CNT_FAIL failing, $CNT_MAN to review"
+    disk_flash
 }
 action_dry() {
     count_selected
@@ -3745,7 +4366,13 @@ suggest_ports() {
     local IFS=,
     echo "${out[*]}"
 }
-settings_sig() { echo "$ADMIN_EMAIL|$EXTRA_PORTS|$SSH_GROUP|$UFW_OUTGOING|$ADMIN_USER"; }
+settings_sig() { echo "$ADMIN_EMAIL|$EXTRA_PORTS|$SSH_GROUP|$UFW_OUTGOING|$ADMIN_USER|$LOG_MODE|$LOG_JOURNAL_MB|$LOG_DAYS|$LOG_FREQ|$LOG_KEEP|$AUDIT_LOG_POLICY|$AUDIT_LOG_MB|$REMOTE_LOG|$REMOTE_LOG_HOST|$REMOTE_LOG_PORT|$REMOTE_LOG_PROTO"; }
+remote_label() { if [[ $REMOTE_LOG == on ]]; then echo "on → $(remote_target)"; else echo "off"; fi; }
+log_label() { # → LOGL
+    log_plan_summary
+    if [[ $LOG_MODE == auto ]]; then LOGL="automatic: $LPS" LOGS="automatic · $LPS_SHORT"
+    else LOGL="manual: $LPS" LOGS="manual · $LPS_SHORT"; fi
+}
 action_apply() {
     count_selected
     ((NSEL)) || { flash "Nothing selected — use Space to select controls"; return; }
@@ -3761,7 +4388,7 @@ action_apply() {
     local sug=""
     ((fw)) && [[ -z $EXTRA_PORTS ]] && sug=$(suggest_ports)
     # Settings never touched: show them once so the defaults are a decision, not an accident.
-    if ((!SETTINGS_REVIEWED && !SETTINGS_TOUCHED)) && [[ $(settings_sig) == "$SETTINGS_SIG0" ]]; then
+    if ((!SETTINGS_REVIEWED && !SETTINGS_TOUCHED && !SETTINGS_SAVED)) && [[ $(settings_sig) == "$SETTINGS_SIG0" ]]; then
         local sb="#Your settings are still the defaults"$'\n'"~The controls you apply will use these. Check them once before going on."$'\n'
         sb+=$'\n'"Admin e-mail ........... $ADMIN_EMAIL"
         sb+=$'\n'"Extra firewall ports ... ${EXTRA_PORTS:-none}  (SSH is always allowed)"
@@ -3770,6 +4397,9 @@ action_apply() {
         sb+=$'\n'"Firewall outgoing ...... $UFW_OUTGOING"
         if [[ -n $ADMIN_USER ]]; then sb+=$'\n'"Admin account .......... $ADMIN_USER"
         else sb+=$'\n'"!Admin account .......... none — SSH group and lock-out checks need one"; fi
+        log_label
+        sb+=$'\n'"Log rotation ........... $LOGS"
+        sb+=$'\n'"Remote logging ......... $(remote_label)"
         dialog "Settings check" 215 "$sb" "Cancel|Change settings|Continue" 2
         case $DLG in
             2) SETTINGS_REVIEWED=1 ;;
@@ -3790,7 +4420,12 @@ action_apply() {
         fi
         draw_main
     fi
-    local body="#Apply $NSEL control(s) to $HOSTNAME?"$'\n'"~Every changed file is backed up first; undo with --restore."
+    local body="#Apply $NSEL control(s) to $HOSTNAME?"$'\n'"~Every changed file is backed up first; undo with --restore." w
+    space_preflight
+    if ((${#SPACE_WARN[@]})); then
+        body+=$'\n'$'\n'"Disk space:"
+        for w in "${SPACE_WARN[@]:0:5}"; do body+=$'\n'"!  ⚠ ${w:0:84}"; done
+    fi
     ((nr)) && body+=$'\n'$'\n'"Controls with side effects:$risky"
     [[ -n ${SSH_CONNECTION:-} ]] && body+=$'\n'$'\n'"!You are on SSH: keep this session open until a new login works."
     dialog "Confirm apply" "$P_ACC" "$body" "Cancel|Dry run first|Apply now" 1
@@ -3926,11 +4561,133 @@ action_admin() {
     for ((i = 0; i < NCTL; i++)); do [[ ${C_ID[i]} == 5.1.4 ]] && audit_one "$i" </dev/null; done
     flash "Admin account set to $u (${ADM_WHY[$u]})"
 }
+# ---- log rotation and remote logging settings ---------------------------------------------
+reaudit_ids() { # re-check controls whose result depends on a setting that just changed
+    local i id
+    for ((i = 0; i < NCTL; i++)); do
+        for id in "$@"; do [[ ${C_ID[i]} == "$id" ]] && audit_one "$i" </dev/null; done
+    done
+    return 0
+}
+log_to_manual() { # switch to manual, starting from the automatic values
+    [[ $LOG_MODE == manual ]] && return 0
+    log_plan
+    LOG_MODE=manual LOG_JOURNAL_MB=$LP_JOURNAL_MB LOG_DAYS=$LP_DAYS LOG_FREQ=$LP_FREQ LOG_KEEP=$LP_KEEP AUDIT_LOG_MB=$LP_AUDIT_MB
+    flash "Manual tuning on — starting from the automatic values"
+}
+ask_number() { # title prompt current min max → NUM (returns 1 if cancelled or invalid)
+    input_dialog "$1" "$2 ($4-$5):" "$3" || return 1
+    if [[ $INPUT =~ ^[0-9]+$ ]] && ((INPUT >= $4 && INPUT <= $5)); then NUM=$INPUT; return 0; fi
+    flash "Enter a number from $4 to $5"
+    return 1
+}
+action_logrotation() {
+    local items hj ha fsh am
+    while true; do
+        log_plan_summary
+        mb_h "$LP_JOURNAL_MB"; hj=$MBH
+        mb_h "$LP_AUDIT_MB"; ha=$MBH
+        mb_h "$LP_FS_MB"; fsh=$MBH
+        am=""
+        [[ $LOG_MODE == auto ]] && am="  (auto)"
+        items=("Mode ................. $([[ $LOG_MODE == auto ]] && echo "Automatic — sized to your disk" || echo "Manual — your values")"
+            "Journal size limit ... $hj$am"
+            "Journal kept for ..... $LP_DAYS days$am"
+            "Rotate log files ..... $LP_FREQ$am"
+            "Rotated copies kept .. $LP_KEEP$am"
+            "Audit logs ........... $([[ $AUDIT_LOG_POLICY == keep ]] && echo "keep all (CIS Level 2)" || echo "rotate, cap the size")"
+            "Audit log budget ..... $([[ $AUDIT_LOG_POLICY == keep ]] && echo "not used while all are kept" || echo "$ha$am")"
+            "Back")
+        LIST_DESC=(
+            "Automatic picks every value below from the size of the partition that holds /var/log ($fsh here), so logs cannot fill it. Manual lets you set each value yourself. Changing a value switches to manual."
+            "The systemd journal deletes its oldest entries once it reaches this size. Bigger keeps more history; smaller protects a small disk."
+            "Journal entries older than this are deleted even if there is room."
+            "How often log files under /var/log (syslog, auth.log, the sudo log) start a new file. A file also rotates early if it grows past the size cap."
+            "How many old, compressed copies of each log file are kept before the oldest is deleted."
+            "Keep all: audit logs are never deleted (what CIS Level 2 asks) — they grow until the disk-space actions fire, so the partition must be large. Rotate: the oldest audit logs are overwritten to stay inside the budget; safer on small disks, but CIS 6.2.2.1 will show as failing."
+            "Total space audit logs may use when they rotate. Split into files of equal size."
+            "Return to Settings. Apply control 6.4.8 to put these values in place.")
+        LIST_NOTE=("" "" "" "" "" "" "" "")
+        LIST_NOTE[0]="Now: $LPS"
+        draw_main
+        list_dialog "Log rotation" "${items[@]}" || break
+        case $LIST in
+            0) if [[ $LOG_MODE == auto ]]; then log_to_manual; else LOG_MODE=auto; flash "Automatic tuning — values follow your disk size"; fi ;;
+            1) ask_number "Journal size limit" "Megabytes the journal may use" "$LP_JOURNAL_MB" 16 102400 && { log_to_manual; LOG_JOURNAL_MB=$NUM; } ;;
+            2) ask_number "Journal retention" "Days to keep journal entries" "$LP_DAYS" 1 3650 && { log_to_manual; LOG_DAYS=$NUM; } ;;
+            3)
+                LIST_DEFAULT=1
+                [[ $LP_FREQ == daily ]] && LIST_DEFAULT=0
+                [[ $LP_FREQ == monthly ]] && LIST_DEFAULT=2
+                draw_main
+                if list_dialog "Rotate log files" "daily" "weekly" "monthly"; then
+                    log_to_manual
+                    case $LIST in 0) LOG_FREQ=daily ;; 1) LOG_FREQ=weekly ;; 2) LOG_FREQ=monthly ;; esac
+                fi ;;
+            4) ask_number "Rotated copies kept" "Old copies of each log file to keep" "$LP_KEEP" 1 366 && { log_to_manual; LOG_KEEP=$NUM; } ;;
+            5) if [[ $AUDIT_LOG_POLICY == keep ]]; then AUDIT_LOG_POLICY=rotate; flash "Audit logs will rotate — CIS 6.2.2.1 will show as failing"
+                else AUDIT_LOG_POLICY=keep; flash "Audit logs are all kept (CIS Level 2)"; fi ;;
+            6) if [[ $AUDIT_LOG_POLICY == keep ]]; then flash "Set Audit logs to rotate first"
+                else ask_number "Audit log budget" "Megabytes audit logs may use in total" "$LP_AUDIT_MB" 16 102400 && { log_to_manual; AUDIT_LOG_MB=$NUM; }; fi ;;
+            *) break ;;
+        esac
+    done
+    reaudit_ids 6.4.8 6.2.2.1
+}
+action_remote_log() {
+    local items
+    while true; do
+        items=("Remote logging ....... $([[ $REMOTE_LOG == on ]] && echo "ON" || echo "off")"
+            "Log server ........... ${REMOTE_LOG_HOST:-(not set)}"
+            "Port ................. $REMOTE_LOG_PORT"
+            "Protocol ............. $REMOTE_LOG_PROTO"
+            "Back")
+        LIST_DESC=(
+            "On: a copy of every log message is sent to your log server, so the evidence survives even if this machine is compromised or its disk fills. Off: logs stay on this machine only. Press Enter to switch."
+            "Host name or IP address of the log server (a syslog receiver such as rsyslog, syslog-ng, Graylog or a SIEM)."
+            "Port the log server listens on. Usual values: 514 for tcp and udp, 6514 for tls."
+            "tcp: reliable, unencrypted. udp: unencrypted and messages can be lost. tls: encrypted; the server needs a certificate for its host name from a CA this machine trusts."
+            "Return to Settings. Apply control 6.4.9 to switch forwarding on or off.")
+        LIST_NOTE=("" "" "" "" "")
+        [[ $REMOTE_LOG == on && $REMOTE_LOG_PROTO != tls ]] && LIST_NOTE[3]="Warning: $REMOTE_LOG_PROTO sends logs unencrypted — trusted networks only"
+        draw_main
+        list_dialog "Remote logging" "${items[@]}" || break
+        case $LIST in
+            0)
+                if [[ $REMOTE_LOG == on ]]; then REMOTE_LOG=off; flash "Remote logging off — apply 6.4.9 to stop forwarding"
+                elif [[ -z $REMOTE_LOG_HOST ]]; then
+                    if input_dialog "Log server" "Host name or IP address of your log server:" ""; then
+                        if valid_host "$INPUT"; then REMOTE_LOG_HOST=$INPUT REMOTE_LOG=on; flash "Remote logging on — apply 6.4.9 to start forwarding"
+                        else flash "Not a valid host name or IP address"; fi
+                    fi
+                else REMOTE_LOG=on; flash "Remote logging on — apply 6.4.9 to start forwarding"; fi ;;
+            1) input_dialog "Log server" "Host name or IP address of your log server:" "$REMOTE_LOG_HOST" &&
+                { if valid_host "$INPUT"; then REMOTE_LOG_HOST=$INPUT; else flash "Not a valid host name or IP address"; fi; } ;;
+            2) ask_number "Port" "Port of the log server" "$REMOTE_LOG_PORT" 1 65535 && REMOTE_LOG_PORT=$NUM ;;
+            3)
+                LIST_DEFAULT=0
+                [[ $REMOTE_LOG_PROTO == udp ]] && LIST_DEFAULT=1
+                [[ $REMOTE_LOG_PROTO == tls ]] && LIST_DEFAULT=2
+                draw_main
+                if list_dialog "Protocol" "tcp   reliable, unencrypted" "udp   unencrypted, can lose messages" "tls   encrypted (needs a trusted server certificate)"; then
+                    local old=$REMOTE_LOG_PROTO
+                    case $LIST in 0) REMOTE_LOG_PROTO=tcp ;; 1) REMOTE_LOG_PROTO=udp ;; 2) REMOTE_LOG_PROTO=tls ;; esac
+                    # follow the usual port unless the user chose their own
+                    if [[ $REMOTE_LOG_PROTO == tls && $REMOTE_LOG_PORT == 514 ]]; then REMOTE_LOG_PORT=6514
+                    elif [[ $REMOTE_LOG_PROTO != tls && $old == tls && $REMOTE_LOG_PORT == 6514 ]]; then REMOTE_LOG_PORT=514; fi
+                fi ;;
+            *) break ;;
+        esac
+    done
+    reaudit_ids 6.4.9
+}
 action_settings() {
     local items
     while true; do
+        log_label
         items=("Admin e-mail ........ $ADMIN_EMAIL" "Extra UFW ports ..... ${EXTRA_PORTS:-none}" "SSH allow group ..... $SSH_GROUP"
-            "UFW outgoing ........ $UFW_OUTGOING" "Admin account ....... ${ADMIN_USER:-(none — Enter to choose)}" "Done")
+            "UFW outgoing ........ $UFW_OUTGOING" "Admin account ....... ${ADMIN_USER:-(none — Enter to choose)}"
+            "Log rotation ........ $LOGS" "Remote logging ...... $(remote_label)" "Done")
         draw_main
         list_dialog "Settings" "${items[@]}" || return
         case $LIST in
@@ -3942,6 +4699,8 @@ action_settings() {
                 { [[ $INPUT =~ ^[a-z_][a-z0-9_-]*$ ]] && SSH_GROUP=$INPUT || flash "Invalid group name"; } ;;
             3) [[ $UFW_OUTGOING == allow ]] && UFW_OUTGOING=deny || UFW_OUTGOING=allow ;;
             4) action_admin ;;
+            5) action_logrotation ;;
+            6) action_remote_log ;;
             *) return ;;
         esac
     done
@@ -3975,6 +4734,16 @@ help_file() {
   • Controls marked ⚠ are never pre-selected when the feature looks in use
     (e.g. IP forwarding on a Docker host, overlayfs with containers).
   • Dry run shows the exact diff of every file and every command without touching the system.
+
+#Disk space, log rotation and remote logging (6.4.x under Logging & Auditing)
+  • 6.4.1-6.4.7 warn when a partition is too small or nearly full for logs, audit records and
+    caches. "⚠ low disk" in the top bar means at least one is. They are review-only.
+  • 6.4.8 keeps logs from filling the disk. Settings → Log rotation: Automatic sizes the limits
+    to your log partition; Manual lets you set journal size, days kept, how often log files
+    rotate and how many copies are kept, and whether audit logs are all kept or capped.
+  • 6.4.9 sends a copy of all logs to a log server. Settings → Remote logging switches it on
+    or off and sets the server, port and protocol (tcp, udp or tls). Apply 6.4.9 afterwards.
+  • Settings are saved to /etc/cis-hardening.conf when you apply and reused on later runs.
 
 #Command line
   --audit   read-only report       --dry-run   plan only        --apply --yes   unattended
@@ -4050,6 +4819,7 @@ tui_main() {
     animate_score 0 "$SCORE"
     SETTINGS_SIG0=$(settings_sig)
     flash "Scan complete · $CNT_FAIL failing controls pre-selected · h for help"
+    disk_flash
     while true; do
         if ((RESIZED)); then RESIZED=0; tui_size; clamp_cursor; printf '%s\e[2J' "$N0"; fi
         draw_main
@@ -4129,6 +4899,7 @@ main() {
     ensure_utf8
     tui_strings
     trap cleanup_exit EXIT
+    load_saved_settings
     parse_args "$@"
     setup_colors
     [[ $MODE == help ]] && { usage; exit 0; }
