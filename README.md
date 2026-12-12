@@ -23,7 +23,7 @@
 - **Read-only audit** (`--audit`) and **dry run** (`--dry-run`) — the dry run prints the exact diff of every file and every command, and changes nothing.
 - **Updated to the current CIS benchmarks** — controls follow the layout of CIS Debian Linux 12 v2.0.0, Debian 13 v1.1.0 and Ubuntu 22.04 v3.0.0 / 24.04 v2.0.0 / 26.04 v1.0.0.
 - **Profiles** — Level 1 / Level 2, Server / Workstation, switchable in the UI or with `--profile`.
-- **Backups and one-command undo** — every changed file is backed up per run; `--restore RUN_ID` puts it all back.
+- **Backups, Restore and Change** — every Apply first saves all of `/etc` as a compressed snapshot in `/root/cis-hardening-backups` and backs up each changed file. Afterwards you can undo a whole run, undo a single setting, set your own value for SSH, password and timeout settings, and reinstall or remove packages (see [Backups, Restore and Change](#backups-restore-and-change)).
 - **Lock-out protection** — SSH changes are validated with `sshd -t` and rolled back if invalid; UFW always allows the port sshd really listens on before it is enabled; controls with side effects are never pre-selected when the feature looks in use (e.g. IP forwarding on a Docker host).
 
 ## Quick start
@@ -49,8 +49,9 @@ Run it with `sudo` from your normal admin account (not a root login) — the scr
 | <kbd>←</kbd> <kbd>→</kbd> | fold / unfold a section |
 | <kbd>Space</kbd> | select a control — on a section header, select all failing controls in it |
 | <kbd>Enter</kbd> | section: fold · control: actions menu (re-check, dry-run or apply just this one) · button: activate |
-| <kbd>Tab</kbd> | jump to the button bar (Profile · Settings · Audit · Dry run · Apply · Help · Quit) |
+| <kbd>Tab</kbd> | jump to the button bar (Profile · Settings · Audit · Dry run · Apply · Help · Quit). Once the script has changed the machine, **Restore** and **Change** appear next to Apply. |
 | <kbd>p</kbd> <kbd>s</kbd> <kbd>a</kbd> <kbd>d</kbd> <kbd>h</kbd> <kbd>q</kbd> | the highlighted first letter of each button: profile · settings · audit · dry run · help · quit |
+| <kbd>r</kbd> <kbd>c</kbd> | restore · change |
 | <kbd>/</kbd> <kbd>l</kbd> | find a control · show controls outside your profile |
 | Apply | no shortcut key on purpose: <kbd>Tab</kbd>, move right to the orange Apply button next to Dry run, <kbd>Enter</kbd>. The first time, untouched settings are shown for a last check before the confirmation. |
 | <kbd>n</kbd> (in a plan or report) | jump to the next control that had a problem |
@@ -69,7 +70,16 @@ Status icons: ✔ pass · ✘ fail · ◆ review (manual check) · ○ not appli
 ### Command line
 
 ```text
---audit | --dry-run | --apply [--yes] | --restore RUN_ID | --list | --list-runs
+--audit | --dry-run | --apply [--yes] | --list
+--list-runs       history of runs on this machine (profile used, score, snapshots)
+--list-changes    settings this script changed, and packages it added or removed
+--restore RUN_ID  put back every file one run changed
+--restore-snapshot FILE [--all-etc]
+                  put back the files this script changed (or all of /etc) from a snapshot
+--undo IDS|all    undo single settings, e.g. --undo 5.1.13,5.4.3.2   (--dry-run previews it)
+--set ID:KEY=V    your own value for a setting, e.g. --set 5.1.13:logingracetime=30
+--package-removal keep (default) | purge
+--reinstall-package NAMES | --remove-package NAMES
 -p, --profile     l1-server (default) | l2-server | l1-workstation | l2-workstation
 -c, --controls    failing (default) | all | comma list of IDs or sections, e.g. 5.1,3.3,X.2
 --email ADDR      alerts for Fail2Ban / auditd / chkrootkit (default root)
@@ -132,6 +142,47 @@ Control **5.1.2FA** (listed with the SSH controls, marked `+` because it is an o
 
 Select it with <kbd>/</kbd> `2fa` <kbd>Space</kbd> in Mission Control, or `--controls 5.1.2FA` on the command line.
 
+### Backups, Restore and Change
+
+**What is saved, and when**
+
+| What | Where | When |
+|---|---|---|
+| Snapshot of all of `/etc` plus the list of installed packages, as `cis-hardening-v<version>-<date>-<time>.tar.gz` (readable by root only) | `/root/cis-hardening-backups/` | before every Apply. The newest 9 are kept, plus the very first one (the machine before this script touched it) — 10 at most. |
+| A copy of each file a run changes, and the run's log and report | `/var/backups/cis-hardening/run-<id>/` | during every run |
+| What each control changed, line by line, so one setting can be undone without touching the others; the run history; the packages added or removed | `/var/lib/cis-hardening/` | after every Apply |
+| The profile you used, your settings and your own values | `/etc/cis-hardening.conf` | after every Apply; loaded again on the next start |
+
+The snapshot is a `tar.gz` rather than a zip: `tar` is on every Debian and Ubuntu system, and it keeps owners and permissions, which a zip does not.
+
+When the script finds that it has run before, it loads the profile used last time, shows the last run on the status line (and in the `--audit` header), and adds two buttons next to Apply.
+
+**Restore** (<kbd>r</kbd>)
+
+- *Undo a whole run* — every file that Apply run changed goes back to what it was just before it.
+- *Put /etc back from a snapshot* — either only the files this script has changed (recommended), or the whole of `/etc`. The `/etc` of that moment is saved as a new snapshot first.
+- *Packages* — packages the script removed can be reinstalled; packages it installed (auditd, AIDE, UFW, Fail2Ban …) can be removed, and the settings that depend on them are undone first. Entries that cannot be changed are greyed out with the reason: a removed package that is no longer in your package sources, or an installed one that is needed to manage the machine (`sudo`, `openssh-server`, `apparmor`).
+
+**Change** (<kbd>c</kbd>)
+
+- *SSH login*, *Password rules*, *Timeouts* — 22 values you can set yourself: login grace time, password attempts, sessions, idle disconnect, root login, forwarding; password length and complexity, lockout, history, expiry; idle shell timeout and sudo password timeout. Each shows the value in force now and what CIS asks for. Apply the change at once, preview it, or keep it for your next Apply.
+  A value outside the CIS range is allowed. That check then shows as failing, marked *your own value*, and is not selected again by default — so a later Apply does not quietly put the CIS value back.
+- *Undo a setting* — puts one setting (or all of them) back to what it was before this script first changed it: SSH, passwords, 2FA, firewall rules, kernel settings and the rest. Only the lines the script added are taken out, so your own edits to the same file stay. If a file was edited since in a way that conflicts, the undo says so and leaves it alone.
+
+Packages are never changed by undoing a setting or restoring a snapshot; they are handled under Restore → Packages only.
+
+**Removing packages when you apply** — if your selection removes packages, Apply asks first:
+
+- *Keep settings* (default): the package is removed, its configuration and data stay on disk, and a reinstall brings the service back as it was.
+- *Remove permanently*: configuration and data are deleted too. The package can still be reinstalled, with default settings.
+
+<p>
+<img src="docs/img/change.png" width="49%" />
+<img src="docs/img/restore-packages.png" width="49%" />
+</p>
+
+What cannot be put back automatically: an AIDE database or audit log that was already written, AppArmor profiles switched to enforce mode, accounts that were locked because they had an empty password, and anything that needs a reboot to leave the running kernel (modules, boot parameters). `--list-changes` shows which settings can be undone fully, partly or not at all.
+
 Every control explains *why* it matters, *what apply changes* and any *risk*. Review-only items (e.g. bootloader password, SUID review) are reported but never changed automatically. Separate partitions can't be created by a script; the audit tells you which are missing.
 
 The score is passing ÷ automatable checks in your profile (Extras excluded). This is a curated implementation of the benchmark guidance, **not a CIS-CAT certification**. Control numbers follow the benchmark's section layout and may differ slightly between benchmark versions.
@@ -142,7 +193,7 @@ Drop-in files wherever the OS supports them, so your own configuration stays unt
 
 `/etc/ssh/sshd_config.d/00-cis-hardening.conf` · `/etc/sysctl.d/99-zz-cis-hardening.conf` · `/etc/modprobe.d/cis-hardening.conf` · `/etc/sudoers.d/60-cis-hardening` (validated with `visudo`) · `/etc/default/grub.d/60-cis-hardening.cfg` · `/etc/audit/rules.d/50-cis-*.rules` · `/etc/systemd/journald.conf.d/60-cis-hardening.conf` · `/etc/profile.d/60-cis-*.sh` · `/etc/security/limits.d/60-cis-hardening.conf`
 
-Backups and logs: `/var/backups/cis-hardening/run-<id>/` (`files/`, `manifest`, `run.log`, `report.txt`).
+Backups and logs: `/var/backups/cis-hardening/run-<id>/` (`files/`, `manifest`, `run.log`, `report.txt`) · snapshots of `/etc`: `/root/cis-hardening-backups/` · history and change records: `/var/lib/cis-hardening/`.
 
 ## Upgrading from v1.0
 

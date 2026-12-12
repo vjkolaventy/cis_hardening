@@ -62,6 +62,7 @@ ADMIN_USER=${SUDO_USER:-}
 [[ $ADMIN_USER == root ]] && ADMIN_USER=""
 
 SETTINGS_TOUCHED=0 # 1 once a setting was given on the command line
+PKG_REMOVAL=keep   # keep (configuration and data stay, reinstall restores the service) | purge
 # Log retention: automatic values are sized to the disk; manual uses the values below.
 LOG_MODE=auto          # auto | manual
 LOG_JOURNAL_MB=""      # journal size limit
@@ -73,6 +74,8 @@ AUDIT_LOG_MB=""        # audit log budget when rotating
 # Remote logging
 REMOTE_LOG=off         # off | on
 REMOTE_LOG_HOST="" REMOTE_LOG_PORT=514 REMOTE_LOG_PROTO=tcp
+RESTORE_ALL=0 UNDO_ARG="" PKG_ARG=""
+SET_ARGS=()
 RUN_ID=""
 RUN_DIR=""
 RUN_LOG=/dev/null
@@ -156,7 +159,19 @@ ${BLD}OPTIONS${R}
       --report FILE     also write the audit/dry-run report to FILE (plain text)
       (settings are saved to /etc/cis-hardening.conf on apply and reused on later runs)
       --list            list all controls and exit
-      --list-runs       list previous apply runs that can be restored
+      --list-runs       history of runs on this machine (profile, score, snapshots)
+      --list-changes    settings this script changed and packages it added or removed
+      --undo IDS        undo individual settings, e.g. --undo 5.1.13,5.4.3.2 — or --undo all
+                        (add --dry-run to preview)
+      --set ID:KEY=V    use your own value for a setting, e.g. --set 5.1.13:logingracetime=30
+                        (SSH, password and timeout settings; see --list-changes and the README)
+      --package-removal keep (default: configuration and data stay, reinstall restores the service)
+                        | purge (remove permanently)
+      --reinstall-package NAMES   put back packages this script removed (see --list-changes)
+      --remove-package NAMES      remove packages this script installed, e.g. auditd,aide,ufw
+                        (the settings that depend on them are undone first)
+      --restore-snapshot FILE   put back the files this script changed from a snapshot of /etc
+                        in /root/cis-hardening-backups (add --all-etc for the whole of /etc)
       --no-color        disable colours in text output
       --force           allow apply on an unsupported OS or inside a container
   -y, --yes             do not ask for confirmation (apply mode)
@@ -170,9 +185,17 @@ parse_args() {
     while (($#)); do
         case $1 in
             --audit) MODE=audit ;;
-            --dry-run) MODE=dry-run; DRY_RUN=1 ;;
-            --apply) MODE=apply ;;
+            --dry-run) DRY_RUN=1; [[ -z $MODE || $MODE == apply ]] && MODE=dry-run ;;
+            --apply) [[ $MODE == dry-run ]] || MODE=apply ;;
             --restore) MODE=restore; RESTORE_ID=${2:-}; shift ;;
+            --restore-snapshot) MODE=restore-snapshot; RESTORE_ID=${2:-}; shift ;;
+            --all-etc) RESTORE_ALL=1 ;;
+            --undo) MODE=undo; UNDO_ARG=${2:-}; shift ;;
+            --list-changes) MODE=list-changes ;;
+            --reinstall-package) MODE=pkg-reinstall; PKG_ARG=${2:-}; shift ;;
+            --remove-package) MODE=pkg-remove; PKG_ARG=${2:-}; shift ;;
+            --set) SET_ARGS+=("${2:-}"); shift ;;
+            --package-removal) PKG_REMOVAL=${2:-}; [[ $PKG_REMOVAL == @(keep|purge) ]] || die "--package-removal must be keep or purge" 2; shift ;;
             --list) MODE=list ;;
             --list-runs) MODE=list-runs ;;
             -p | --profile)
@@ -238,7 +261,11 @@ REMOTE_LOG=$REMOTE_LOG
 REMOTE_LOG_HOST=$REMOTE_LOG_HOST
 REMOTE_LOG_PORT=$REMOTE_LOG_PORT
 REMOTE_LOG_PROTO=$REMOTE_LOG_PROTO
+PROFILE=L$PROFILE_LVL$PROFILE_TYPE
+PKG_REMOVAL=$PKG_REMOVAL
 EOF
+    local k # your own values for individual settings (Change)
+    for k in "${!OVR[@]}"; do printf 'SET.%s=%s\n' "$k" "${OVR[$k]}"; done | sort
 }
 load_saved_settings() { # the file is read as data, never executed; anything invalid is ignored
     [[ -r $F_SETTINGS ]] || return 0
@@ -260,6 +287,9 @@ load_saved_settings() { # the file is read as data, never executed; anything inv
             REMOTE_LOG_HOST) [[ -z $v ]] || valid_host "$v" && REMOTE_LOG_HOST=$v ;;
             REMOTE_LOG_PORT) [[ $v =~ ^[0-9]{1,5}$ ]] && ((v >= 1 && v <= 65535)) && REMOTE_LOG_PORT=$v ;;
             REMOTE_LOG_PROTO) [[ $v == @(tcp|udp|tls) ]] && REMOTE_LOG_PROTO=$v ;;
+            PROFILE) [[ $v =~ ^L([12])([SW])$ ]] && PROFILE_LVL=${BASH_REMATCH[1]} PROFILE_TYPE=${BASH_REMATCH[2]} ;;
+            PKG_REMOVAL) [[ $v == @(keep|purge) ]] && PKG_REMOVAL=$v ;;
+            SET.*) [[ ${k#SET.} =~ ^[0-9A-Za-z.]+:[a-z_]+$ && $v =~ ^[A-Za-z0-9:,._-]{1,40}$ ]] && OVR[${k#SET.}]=$v ;; # checked again once the settings table is loaded
         esac
     done <"$F_SETTINGS"
     [[ $REMOTE_LOG == on && -z $REMOTE_LOG_HOST ]] && REMOTE_LOG=off
@@ -342,12 +372,36 @@ new_run() {
     logline "run $RUN_ID started · mode=$MODE dry_run=$DRY_RUN · $OS_NAME · profile L$PROFILE_LVL$PROFILE_TYPE"
 }
 
-flag() { : >"$RUN_DIR/flags/$1"; }
+# ---- change journal ----------------------------------------------------------------
+# While a control is applied, everything it changes is written to its journal, so that
+# one setting can be undone later without touching the others. One record per line,
+# fields separated by the unit-separator character:
+#   D path existed mode owner diff-file     a file was written or removed (line diff kept)
+#   M path old-mode old-owner               permissions or ownership changed
+#   C class inverse description             a command ran; class: 1 = inverse undoes it,
+#                                           2 = inverse runs after files are put back,
+#                                           n = nothing to undo, 0 = cannot be undone automatically
+#   P install|remove mode pkg=version...    packages (never undone with a setting)
+#   X flag                                  service to reload / config to regenerate afterwards
+US=$'\x1f'
+JOURNAL=""    # journal file of the control being applied (set by apply_one)
+JOURNAL_OFF=0 # 1 while undoing: an undo is not itself recorded as a change
+UNDO_NEXT=""  # how the next do_cmd can be undone
+jrec() {
+    [[ -n $JOURNAL && $JOURNAL_OFF == 0 && $DRY_RUN == 0 ]] || return 0
+    printf '%s\n' "$1" >>"$JOURNAL"
+}
+undo_with() { UNDO_NEXT="1$US$*"; } # the shell command that reverses the next do_cmd
+undo_last() { UNDO_NEXT="2$US$*"; } # same, but it must run after the files are back
+undo_none() { UNDO_NEXT="n$US"; }   # the next do_cmd leaves nothing to undo
+
+flag() { : >"$RUN_DIR/flags/$1"; jrec "X$US$1"; }
 flagged() { [[ -e $RUN_DIR/flags/$1 ]]; }
 
 # do_cmd "what it does" cmd args...   (runs, or records the plan in dry-run)
 do_cmd() {
-    local desc=$1
+    local desc=$1 u=${UNDO_NEXT:-0$US}
+    UNDO_NEXT=""
     shift
     if ((DRY_RUN)); then
         note "  ▸ would run: $*"
@@ -357,8 +411,24 @@ do_cmd() {
     logline "\$ $*"
     "$@" </dev/null >>"$RUN_LOG" 2>&1
     local rc=$?
-    ((rc)) && note "    ✘ failed (exit $rc): $*" && logline "exit $rc"
+    if ((rc)); then note "    ✘ failed (exit $rc): $*"; logline "exit $rc"; else jrec "C$US$u$US$desc"; fi
     return $rc
+}
+JD=""
+jdiff_prep() { # before-file after-file (either may be /dev/null) — compare the real files, byte for byte
+    JD=""
+    [[ -n $JOURNAL && $JOURNAL_OFF == 0 ]] || return 0
+    JD=$RUN_DIR/.jdiff.tmp
+    diff -U0 "$1" "$2" >"$JD" 2>/dev/null
+    return 0
+}
+jdiff() { # path existed mode owner → D record pointing at the line diff prepared by jdiff_prep
+    [[ -n $JD ]] || return 0
+    local n=1
+    [[ -f $JOURNAL ]] && n=$(($(wc -l <"$JOURNAL") + 1))
+    mv -f "$JD" "$JOURNAL.$n.diff"
+    JD=""
+    jrec "D$US$1$US$2$US$3$US$4$US${JOURNAL##*/}.$n.diff"
 }
 
 # Back up a path once per run so --restore can put it back (or delete it).
@@ -382,7 +452,11 @@ write_file() {
     src=$(planned_src "$f")
     if [[ -f $src ]]; then exists=1; cur=$(<"$src"); fi
     if ((exists)) && [[ $cur == "$content" ]]; then
-        if [[ -n $mode && $(stat -c %a "$f") != "${mode#0}" ]]; then do_cmd "chmod $mode $f" chmod "$mode" "$f"; fi
+        if [[ -n $mode && $(stat -c %a "$f") != "${mode#0}" ]]; then
+            backup_meta "$f"
+            undo_none
+            do_cmd "chmod $mode $f" chmod "$mode" "$f"
+        fi
         return 0
     fi
     if ((DRY_RUN)); then
@@ -393,15 +467,21 @@ write_file() {
         mkdir -p "$RUN_DIR/shadow${f%/*}" && printf '%s\n' "$content" >"$RUN_DIR/shadow$f"
         return 0
     fi
-    [[ -z $mode ]] && { if ((exists)); then mode=$(stat -c %a "$f"); else mode=0644; fi; }
+    local omode=$mode oown=$own
+    ((exists)) && { omode=$(stat -c %a "$f"); oown=$(stat -c %U:%G "$f"); }
+    [[ -z $mode ]] && { if ((exists)); then mode=$omode; else mode=0644; fi; }
     backup_path "$f"
     mkdir -p "${f%/*}" || return 1
     local tmp
     tmp=$(mktemp "${f%/*}/.cis-tmp.XXXXXX") || return 1
-    if printf '%s\n' "$content" >"$tmp" && chmod "$mode" "$tmp" && chown "$own" "$tmp" && mv -f "$tmp" "$f"; then
-        if ((exists)); then note "  ✎ modified $f"; else note "  ✎ created $f"; fi
-        logline "wrote $f"
-        return 0
+    if printf '%s\n' "$content" >"$tmp" && chmod "$mode" "$tmp" && chown "$own" "$tmp"; then
+        if ((exists)); then jdiff_prep "$f" "$tmp"; else jdiff_prep /dev/null "$tmp"; fi
+        if mv -f "$tmp" "$f"; then
+            if ((exists)); then note "  ✎ modified $f"; else note "  ✎ created $f"; fi
+            logline "wrote $f"
+            jdiff "$f" "$exists" "${omode:-$mode}" "$oown"
+            return 0
+        fi
     fi
     rm -f "$tmp"
     note "    ✘ could not write $f"
@@ -414,7 +494,16 @@ remove_file() {
     [[ -e $f ]] || return 0
     if ((DRY_RUN)); then note "  ✎ would remove $f"; return 0; fi
     backup_path "$f"
-    if rm -f "$f"; then note "  ✎ removed $f"; logline "removed $f"; return 0; fi
+    local wmode wown
+    wmode=$(stat -c %a "$f") wown=$(stat -c %U:%G "$f")
+    JD=""
+    [[ -f $f ]] && jdiff_prep "$f" /dev/null
+    if rm -f "$f"; then
+        note "  ✎ removed $f"
+        logline "removed $f"
+        jdiff "$f" 1 "$wmode" "$wown"
+        return 0
+    fi
     note "    ✘ could not remove $f"
     return 1
 }
@@ -478,6 +567,7 @@ set_mode() { # path mode
     [[ -e $f ]] || return 0
     [[ $(stat -Lc %a "$f") == "${m#0}" ]] && return 0
     backup_meta "$f"
+    undo_none # the M record puts the mode back
     do_cmd "chmod $m $f" chmod "$m" "$f"
 }
 set_owner() { # path user:group
@@ -485,13 +575,17 @@ set_owner() { # path user:group
     [[ -e $f ]] || return 0
     [[ $(stat -Lc %U:%G "$f") == "$o" ]] && return 0
     backup_meta "$f"
+    undo_none
     do_cmd "chown $o $f" chown "$o" "$f"
 }
 # Permissions-only changes are recorded so restore can reset mode/owner.
 backup_meta() {
     ((DRY_RUN)) && return 0
     [[ -n $RUN_DIR && -f $RUN_DIR/manifest ]] || return 0
-    printf 'M\t%s\t%s\t%s\n' "$1" "$(stat -Lc %a "$1")" "$(stat -Lc %U:%G "$1")" >>"$RUN_DIR/manifest"
+    local om oo
+    om=$(stat -Lc %a "$1") oo=$(stat -Lc %U:%G "$1")
+    printf 'M\t%s\t%s\t%s\n' "$1" "$om" "$oo" >>"$RUN_DIR/manifest"
+    jrec "M$US$1$US$om$US$oo"
 }
 
 apt_install() {
@@ -500,24 +594,55 @@ apt_install() {
     ((${#missing[@]})) || return 0
     if ((DRY_RUN)); then note "  ▸ would install: ${missing[*]}"; return 0; fi
     if [[ ! -e $RUN_DIR/flags/apt-updated ]]; then
-        do_cmd "refresh package lists" apt-get update -q && flag apt-updated
+        undo_none
+        do_cmd "refresh package lists" apt-get update -q && : >"$RUN_DIR/flags/apt-updated"
     fi
+    undo_none
     do_cmd "install ${missing[*]}" env DEBIAN_FRONTEND=noninteractive apt-get install -y -q \
         -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold "${missing[@]}" || return 1
-    for p in "${missing[@]}"; do PKG[$p]=1; done
+    local got=()
+    for p in "${missing[@]}"; do
+        PKG[$p]=1
+        got+=("$p=$(dpkg-query -W -f='${Version}' "$p" 2>/dev/null)")
+    done
+    jrec "P${US}install$US-$US${got[*]}"
 }
 
-apt_purge() {
-    local p present=()
+# Package removal. PKG_REMOVAL=keep leaves configuration and data on disk, so a later
+# reinstall brings the service back as it was; purge deletes them for good.
+installed_versions() { dpkg-query -W -f='${Package}=${Version} ${db:Status-Abbrev}\n' 2>/dev/null | awk '$2 ~ /^ii/ {print $1}' | sort; }
+apt_remove() {
+    local p present=() verb=remove before gone
     for p in "$@"; do pkg_installed "$p" && present+=("$p"); done
     ((${#present[@]})) || return 0
-    do_cmd "purge ${present[*]}" env DEBIAN_FRONTEND=noninteractive apt-get purge -y -q "${present[@]}" || return 1
+    [[ $PKG_REMOVAL == purge ]] && verb=purge
+    if ((DRY_RUN)); then
+        if [[ $verb == purge ]]; then note "  ▸ would remove permanently (configuration and data deleted): ${present[*]}"
+        else note "  ▸ would remove, keeping configuration and data: ${present[*]}"; fi
+        return 0
+    fi
+    before=$(installed_versions)
+    undo_none
+    do_cmd "$verb ${present[*]}" env DEBIAN_FRONTEND=noninteractive apt-get "$verb" -y -q "${present[@]}" || return 1
     for p in "${present[@]}"; do unset "PKG[$p]"; done
+    gone=$(comm -23 <(printf '%s\n' "$before") <(installed_versions) | paste -sd' ')
+    jrec "P${US}remove$US$PKG_REMOVAL$US$gone"
+    [[ $gone == *" "* ]] && note "  ℹ apt removed: $gone"
+    return 0
 }
+apt_purge() { apt_remove "$@"; }
 
 svc_enable_now() {
-    local u
-    for u in "$@"; do do_cmd "enable --now $u" systemctl enable --now "$u" || return 1; done
+    local u inv
+    for u in "$@"; do
+        inv=""
+        if ((!DRY_RUN)); then
+            systemctl is-active --quiet "$u" 2>/dev/null || inv="systemctl stop $u"
+            systemctl is-enabled --quiet "$u" 2>/dev/null || inv="systemctl disable $u${inv:+; $inv}"
+        fi
+        if [[ -n $inv ]]; then undo_with "$inv"; else undo_none; fi
+        do_cmd "enable --now $u" systemctl enable --now "$u" || return 1
+    done
 }
 
 # --------------------------------------------------------------- restore ----
@@ -735,6 +860,7 @@ apply_mod() {
         kv_edit "$F_MODPROBE" "install[[:space:]]+$m" "install $m /bin/false" "$MANAGED_HDR" || return 1
         kv_edit "$F_MODPROBE" "blacklist[[:space:]]+$m" "blacklist $m" "$MANAGED_HDR" || return 1
         if grep -q "^${m//-/_} " /proc/modules 2>/dev/null; then
+            undo_none # a reboot (or modprobe) loads it again once the blacklist is gone
             do_cmd "unload $m" modprobe -r "$m" || note "    ⚠ $m is in use; it stays loaded until reboot"
         fi
     done
@@ -775,7 +901,10 @@ apply_sysctl() {
     for kv in $1; do
         k=${kv%%=*} v=${kv#*=}
         kv_edit "$F_SYSCTL" "${k//./\\.}" "$k = $v" "$MANAGED_HDR" || return 1
-        sysctl_runtime "$k" && do_cmd "set $k=$v now" sysctl -q -w "$k=$v"
+        if sysctl_runtime "$k"; then
+            undo_with "sysctl -q -w $k='$SYSCTL_RT'"
+            do_cmd "set $k=$v now" sysctl -q -w "$k=$v"
+        fi
     done
     return 0
 }
@@ -824,11 +953,20 @@ audit_sshd() {
         absent) DETAIL="openssh-server not installed"; return 3 ;;
         error) DETAIL="sshd -T failed (run as root, check host keys)"; return 2 ;;
     esac
-    local spec key op want line bad=() shown=()
+    local spec key op want line bad=() shown=() own=0 ov now
     IFS=';' read -ra _specs <<<"$1"
     for spec in "${_specs[@]}"; do
         IFS='|' read -r key op want line <<<"$spec"
         if [[ -z ${SSHD[$key]+x} ]]; then bad+=("$key unknown to this sshd"); continue; fi
+        ov=${OVR[$CUR_ID:$key]:-}
+        if [[ -n $ov ]]; then # you chose your own value for this one
+            now=${SSHD[$key],,}
+            [[ $now == without-password ]] && now=prohibit-password
+            if [[ $now != "${ov,,}" ]]; then bad+=("$key=$now, your value $ov is not applied yet"); continue; fi
+            if sshd_check "$key" "$op" "$want"; then shown+=("$key=$ov (your value)")
+            else bad+=("$key=$ov is your own value, outside what CIS asks"); ((own++)); fi
+            continue
+        fi
         if [[ $op == noweak ]]; then
             local w=() a
             for a in ${SSHD[$key]//,/ }; do [[ " $want " == *" $a "* ]] && w+=("$a"); done
@@ -839,6 +977,7 @@ audit_sshd() {
             shown+=("$key=${SSHD[$key]}")
         fi
     done
+    ((own && own == ${#bad[@]})) && CUSTOM=1
     if ((${#bad[@]})); then DETAIL="${bad[*]}"; return 1; fi
     DETAIL="${shown[*]}"
     return 0
@@ -861,6 +1000,7 @@ apply_sshd() {
             "MACs AUTO") line="MACs $(ssh_supported_list mac "$SSH_PREF_MACS")" ;;
             "KexAlgorithms AUTO") line="KexAlgorithms $(ssh_supported_list kex "$SSH_PREF_KEX")" ;;
         esac
+        [[ -n ${OVR[$CUR_ID:$key]:-} ]] && line="${line%% *} ${OVR[$CUR_ID:$key]}" # your own value
         kv_edit "$F_SSHD" "${line%% *}" "$line" "$MANAGED_HDR" || return 1
     done
     flag sshd
@@ -924,11 +1064,11 @@ audit_pkg_absent() { # "pkg pkg|unit"
 apply_pkg_absent() {
     local pkgs=${1%%|*} unit=""
     [[ $1 == *"|"* ]] && unit=${1#*|}
-    [[ -n $unit ]] && do_cmd "stop $unit" systemctl stop $unit 2>/dev/null
+    [[ -n $unit ]] && { undo_none; do_cmd "stop $unit" systemctl stop $unit 2>/dev/null; }
     # shellcheck disable=SC2086
     apt_purge $pkgs
 }
-fix_pkg_absent() { echo "Stops the service and purges the package(s) with apt."; }
+fix_pkg_absent() { echo "Stops the service and removes the package(s) with apt. When you apply, you choose whether configuration and data are kept (the default, so a reinstall brings the service back as it was) or deleted for good."; }
 
 audit_pkg_present() {
     local p miss=()
@@ -961,7 +1101,15 @@ audit_svc_masked() {
     DETAIL="$st"
     return 1
 }
-apply_svc_masked() { do_cmd "stop and mask $1" systemctl --now mask "$1"; }
+apply_svc_masked() {
+    local inv="systemctl unmask $1"
+    if ((!DRY_RUN)); then
+        systemctl is-enabled --quiet "$1" 2>/dev/null && inv+="; systemctl enable $1"
+        systemctl is-active --quiet "$1" 2>/dev/null && inv+="; systemctl start $1"
+    fi
+    undo_with "$inv"
+    do_cmd "stop and mask $1" systemctl --now mask "$1"
+}
 fix_svc_masked() { echo "Stops and masks the unit so it cannot be started."; }
 
 # ---- key/value config files ----------------------------------------------------
@@ -994,7 +1142,7 @@ kv_check() { # op want value
     esac
 }
 audit_kv() {
-    local files write header specs spec key op want line dflt bad=() ok=()
+    local files write header specs spec key op want line dflt bad=() ok=() own=0 ov
     IFS='^' read -r files write header specs <<<"$1"
     # shellcheck disable=SC2206
     local flist=($files)
@@ -1003,6 +1151,13 @@ audit_kv() {
     for spec in "${_specs[@]}"; do
         IFS='|' read -r key op want line dflt <<<"$spec"
         kv_effective "$key" "${flist[@]}"
+        ov=${OVR[$CUR_ID:${key,,}]:-}
+        if [[ -n $ov ]]; then # you chose your own value for this one
+            if ((KV_SET == 0)) || [[ ${KV_VAL,,} != "${ov,,}" ]]; then bad+=("$key=${KV_VAL:-unset}, your value $ov is not applied yet"); continue; fi
+            if kv_check "$op" "$want" "$KV_VAL"; then ok+=("$key=$KV_VAL (your value)")
+            else bad+=("$key=$KV_VAL is your own value, outside what CIS asks"); ((own++)); fi
+            continue
+        fi
         if ((KV_SET == 0)); then
             if [[ -n $dflt ]] && kv_check "$op" "$want" "$dflt"; then ok+=("$key=$dflt (default)"); continue; fi
             bad+=("$key unset")
@@ -1010,6 +1165,7 @@ audit_kv() {
         fi
         if kv_check "$op" "$want" "$KV_VAL"; then ok+=("$key${KV_VAL:+=$KV_VAL}"); else bad+=("$key=$KV_VAL"); fi
     done
+    ((own && own == ${#bad[@]})) && CUSTOM=1
     if ((${#bad[@]})); then DETAIL="${bad[*]}"; return 1; fi
     DETAIL="${ok[*]}"
     return 0
@@ -1022,6 +1178,8 @@ apply_kv() {
     for spec in "${_specs[@]}"; do
         IFS='|' read -r key op want line dflt <<<"$spec"
         line=${line//@EMAIL@/$ADMIN_EMAIL}
+        local ov=${OVR[$CUR_ID:${key,,}]:-}
+        [[ -n $ov ]] && line=$(sed -E "s/[^=[:space:]]+[[:space:]]*\$/$ov/" <<<"$line") # your own value
         kv_edit "$write" "$key" "$line" "$header" || return 1
         # a key set in the main file would be overridden by our drop-in, but keep it tidy
     done
@@ -1113,11 +1271,13 @@ apply_mount() {
         write_file /etc/systemd/system/tmp.mount.d/60-cis-hardening.conf "$MANAGED_HDR
 [Mount]
 Options=mode=1777,strictatime,nosuid,nodev,noexec,size=50%%,nr_inodes=1m"
+        undo_none
         do_cmd "reload systemd" systemctl daemon-reload
     else
         note "  ⚠ $p is mounted but not listed in /etc/fstab — add the options manually"
         return 1
     fi
+    undo_none # after an undo the old options return at the next remount or reboot
     do_cmd "remount $p" mount -o "remount,$want" "$p" || note "    ⚠ will take effect after reboot"
 }
 FIX[mount]="Adds the missing options to the /etc/fstab entry (or a systemd drop-in for tmp.mount) and remounts."
@@ -1198,6 +1358,7 @@ audit_x_apport() {
 }
 apply_x_apport() {
     kv_edit /etc/default/apport "enabled" "enabled=0"
+    if systemctl is-enabled --quiet apport.service 2>/dev/null; then undo_with "systemctl enable --now apport.service"; else undo_none; fi
     do_cmd "stop apport" systemctl --now disable apport.service
 }
 FIX[apport]="Sets enabled=0 in /etc/default/apport and stops the service."
@@ -1232,7 +1393,10 @@ audit_x_mta_local() {
 }
 apply_x_mta_local() {
     if pkg_installed postfix; then
-        do_cmd "postfix loopback-only" postconf -e inet_interfaces=loopback-only && do_cmd "restart postfix" systemctl restart postfix
+        local old
+        old=$(postconf -h inet_interfaces 2>/dev/null)
+        undo_with "postconf -e 'inet_interfaces=${old:-all}'; systemctl restart postfix"
+        do_cmd "postfix loopback-only" postconf -e inet_interfaces=loopback-only && { undo_none; do_cmd "restart postfix" systemctl restart postfix; }
     else
         note "  ⚠ only Postfix is handled automatically — restrict your MTA to localhost manually"
         return 1
@@ -1252,7 +1416,10 @@ audit_x_timesync() {
 }
 apply_x_timesync() {
     if systemctl is-active --quiet chrony 2>/dev/null; then
-        systemctl is-active --quiet systemd-timesyncd && do_cmd "disable timesyncd (chrony is active)" systemctl --now mask systemd-timesyncd
+        if systemctl is-active --quiet systemd-timesyncd; then
+            undo_with "systemctl unmask systemd-timesyncd; systemctl enable --now systemd-timesyncd"
+            do_cmd "disable timesyncd (chrony is active)" systemctl --now mask systemd-timesyncd
+        fi
         return 0
     fi
     if pkg_installed chrony; then svc_enable_now chrony; return; fi
@@ -1333,17 +1500,35 @@ audit_x_ufw_active() {
     DETAIL="active · enabled at boot"
     return 0
 }
+ufw_rule() { # "description" rule words... — adds a rule; an undo deletes it unless it was already there
+    local desc=$1 core="" w
+    shift
+    for w in "$@"; do
+        [[ $w == comment ]] && break
+        core+="${core:+ }$w"
+    done
+    if ufw show added 2>/dev/null | sed 's/ comment .*//' | grep -qxF "ufw $core"; then undo_none; else undo_with "ufw delete $core"; fi
+    do_cmd "$desc" ufw "$@"
+}
+ufw_old_default() { # INPUT|OUTPUT|FORWARD → the current default as a ufw word
+    case $(sed -n "s/^DEFAULT_${1}_POLICY=\"\(.*\)\"/\1/p" /etc/default/ufw 2>/dev/null) in
+        ACCEPT) echo allow ;; REJECT) echo reject ;; *) echo deny ;;
+    esac
+}
 apply_x_ufw_active() {
     apt_install ufw || return 1
     local p ports
     ports=$(ssh_ports_all)
     if [[ -z $ports && -n ${SSH_CONNECTION:-} ]]; then note "  ✘ cannot determine the SSH port — refusing to enable the firewall"; return 1; fi
-    for p in $ports; do do_cmd "allow SSH on $p/tcp (rate-limited)" ufw limit "$p/tcp" comment 'SSH (cis-hardening)'; done
+    for p in $ports; do ufw_rule "allow SSH on $p/tcp (rate-limited)" limit "$p/tcp" comment 'SSH (cis-hardening)'; done
     if [[ -n $EXTRA_PORTS ]]; then
         IFS=',' read -ra _xp <<<"$EXTRA_PORTS"
-        for p in "${_xp[@]}"; do do_cmd "allow $p" ufw allow "$p" comment 'cis-hardening'; done
+        for p in "${_xp[@]}"; do ufw_rule "allow $p" allow "$p" comment 'cis-hardening'; done
     fi
+    if systemctl is-enabled --quiet ufw 2>/dev/null; then undo_none; else undo_with "systemctl disable ufw"; fi
     do_cmd "enable ufw at boot" systemctl enable ufw
+    # recorded last, so an undo switches the firewall off before it deletes the SSH rule
+    if [[ $(ufw status 2>/dev/null | head -1) == "Status: active" ]]; then undo_none; else undo_with "ufw disable"; fi
     do_cmd "activate firewall" ufw --force enable
 }
 FIX[ufw_active]="Allows SSH (rate-limited, on the port sshd really uses) plus your extra ports, then enables UFW."
@@ -1361,10 +1546,10 @@ audit_x_ufw_loopback() {
 }
 apply_x_ufw_loopback() {
     apt_install ufw || return 1
-    do_cmd "allow in on lo" ufw allow in on lo
-    do_cmd "allow out on lo" ufw allow out on lo
-    do_cmd "deny spoofed 127.0.0.0/8" ufw deny in from 127.0.0.0/8
-    if grep -q '^IPV6=yes' /etc/default/ufw 2>/dev/null; then do_cmd "deny spoofed ::1" ufw deny in from ::1; fi
+    ufw_rule "allow in on lo" allow in on lo
+    ufw_rule "allow out on lo" allow out on lo
+    ufw_rule "deny spoofed 127.0.0.0/8" deny in from 127.0.0.0/8
+    if grep -q '^IPV6=yes' /etc/default/ufw 2>/dev/null; then ufw_rule "deny spoofed ::1" deny in from ::1; fi
 }
 FIX[ufw_loopback]="Allows traffic on lo and drops packets claiming to come from 127.0.0.0/8 or ::1 on other interfaces."
 audit_x_ufw_default() {
@@ -1380,13 +1565,17 @@ audit_x_ufw_default() {
 }
 apply_x_ufw_default() {
     apt_install ufw || return 1
+    undo_with "ufw default $(ufw_old_default INPUT) incoming"
     do_cmd "default deny incoming" ufw default deny incoming
+    undo_with "ufw default $(ufw_old_default FORWARD) routed"
     do_cmd "default deny routed" ufw default deny routed
     if [[ $UFW_OUTGOING == deny ]]; then
         local r
-        for r in 53 80/tcp 443/tcp 123/udp; do do_cmd "allow out $r" ufw allow out "$r"; done
+        for r in 53 80/tcp 443/tcp 123/udp; do ufw_rule "allow out $r" allow out "$r"; done
+        undo_with "ufw default $(ufw_old_default OUTPUT) outgoing"
         do_cmd "default deny outgoing" ufw default deny outgoing
     else
+        undo_with "ufw default $(ufw_old_default OUTPUT) outgoing"
         do_cmd "default allow outgoing" ufw default allow outgoing
     fi
 }
@@ -1417,8 +1606,9 @@ audit_x_ssh_access() {
 }
 apply_x_ssh_access() {
     if [[ -z $ADMIN_USER ]]; then note "  ✘ run this script with sudo from your admin account so it can be added to '$SSH_GROUP'"; return 1; fi
-    getent group "$SSH_GROUP" >/dev/null || do_cmd "create group $SSH_GROUP" groupadd "$SSH_GROUP" || return 1
-    id -nG "$ADMIN_USER" | tr ' ' '\n' | grep -qx "$SSH_GROUP" || do_cmd "add $ADMIN_USER to $SSH_GROUP" usermod -aG "$SSH_GROUP" "$ADMIN_USER" || return 1
+    getent group "$SSH_GROUP" >/dev/null || { undo_with "groupdel $SSH_GROUP"; do_cmd "create group $SSH_GROUP" groupadd "$SSH_GROUP"; } || return 1
+    id -nG "$ADMIN_USER" | tr ' ' '\n' | grep -qx "$SSH_GROUP" ||
+        { undo_with "gpasswd -d $ADMIN_USER $SSH_GROUP"; do_cmd "add $ADMIN_USER to $SSH_GROUP" usermod -aG "$SSH_GROUP" "$ADMIN_USER"; } || return 1
     apply_sshd "allowgroups|nonempty||AllowGroups $SSH_GROUP"
 }
 FIX[ssh_access]="Creates the SSH group (default 'sshusers'), adds your admin account to it and sets AllowGroups."
@@ -1469,14 +1659,21 @@ audit_x_sudo_reauth() {
     return 2
 }
 audit_x_sudo_timeout() {
-    local v
-    v=$(sudo_grep 'timestamp_timeout\s*=' | grep -oE 'timestamp_timeout\s*=\s*-?[0-9]+' | tail -1 | grep -oE -- '-?[0-9]+$')
+    local v ov=${OVR[$CUR_ID:timestamp_timeout]:-}
+    v=$(sudo_timeout_now)
+    if [[ -n $ov ]]; then
+        if [[ $v != "$ov" ]]; then DETAIL="${v:-15} min, your value $ov is not applied yet"; return 1; fi
+        if ((ov <= 15)); then DETAIL="$ov min (your value)"; return 0; fi
+        CUSTOM=1
+        DETAIL="$ov min is your own value, above the 15 that CIS asks"
+        return 1
+    fi
     if [[ -z $v ]]; then DETAIL="default (15 min)"; return 0; fi
     if ((v >= 0 && v <= 15)); then DETAIL="$v min"; return 0; fi
     DETAIL="timestamp_timeout=$v"
     return 1
 }
-apply_x_sudo_timeout() { sudo_set 'Defaults[[:space:]]+timestamp_timeout' 'Defaults timestamp_timeout=15'; }
+apply_x_sudo_timeout() { sudo_set 'Defaults[[:space:]]+timestamp_timeout' "Defaults timestamp_timeout=$(param timestamp_timeout 15)"; }
 FIX[sudo_timeout]="Sets 'Defaults timestamp_timeout=15' in $F_SUDOERS."
 audit_x_su_restrict() {
     local l g
@@ -1490,14 +1687,25 @@ audit_x_su_restrict() {
     return 0
 }
 apply_x_su_restrict() {
-    getent group sugroup >/dev/null || do_cmd "create empty group sugroup" groupadd sugroup || return 1
+    getent group sugroup >/dev/null || { undo_with "groupdel sugroup"; do_cmd "create empty group sugroup" groupadd sugroup; } || return 1
     kv_edit /etc/pam.d/su 'auth[[:space:]]+(required|requisite)[[:space:]]+pam_wheel\.so' 'auth       required   pam_wheel.so use_uid group=sugroup'
 }
 FIX[su_restrict]="Creates an empty 'sugroup' and requires membership for su (admins keep using sudo)."
 
 # ---- 5.3 PAM --------------------------------------------------------------------
 pam_has() { grep -Eqs "$1" /etc/pam.d/common-auth /etc/pam.d/common-account /etc/pam.d/common-password; }
-pam_update() { do_cmd "pam-auth-update --enable $*" env DEBIAN_FRONTEND=noninteractive pam-auth-update --enable "$@"; }
+pam_update() { # profile... — enables PAM profiles. pam-auth-update rewrites the common-* files itself, so back them up.
+    local f
+    for f in /etc/pam.d/common-auth /etc/pam.d/common-account /etc/pam.d/common-password /etc/pam.d/common-session /etc/pam.d/common-session-noninteractive; do
+        [[ -f $f ]] && backup_path "$f"
+    done
+    if [[ " $* " == *" unix "* ]]; then
+        undo_last "env DEBIAN_FRONTEND=noninteractive pam-auth-update --package" # regenerate from the restored profile
+    else
+        undo_with "env DEBIAN_FRONTEND=noninteractive pam-auth-update --remove $*"
+    fi
+    do_cmd "pam-auth-update --enable $*" env DEBIAN_FRONTEND=noninteractive pam-auth-update --enable "$@"
+}
 audit_x_faillock() {
     pam_has 'pam_faillock\.so.*preauth' && pam_has 'pam_faillock\.so.*authfail' && grep -Eqs 'pam_faillock\.so' /etc/pam.d/common-account &&
         { DETAIL="enabled in common-auth / common-account"; return 0; }
@@ -1535,6 +1743,11 @@ audit_x_pwhistory() {
     l=$(grep -E '^\s*password\s+\S+\s+pam_pwhistory\.so' /etc/pam.d/common-password 2>/dev/null)
     [[ -z $l ]] && { DETAIL="pam_pwhistory not enabled"; return 1; }
     n=$(grep -oE 'remember=[0-9]+' <<<"$l" | cut -d= -f2)
+    local ov=${OVR[$CUR_ID:remember]:-}
+    if [[ -n $ov ]]; then
+        if [[ $n != "$ov" ]]; then DETAIL="remember=${n:-unset}, your value $ov is not applied yet"; return 1; fi
+        if ((ov < 24)); then CUSTOM=1; DETAIL="remember=$ov is your own value, below the 24 that CIS asks"; return 1; fi
+    fi
     ((${n:-0} >= 24)) || { DETAIL="remember=${n:-unset}"; return 1; }
     grep -q enforce_for_root <<<"$l" || { DETAIL="enforce_for_root missing"; return 1; }
     grep -q use_authtok <<<"$l" || { DETAIL="use_authtok missing"; return 1; }
@@ -1547,7 +1760,7 @@ Default: yes
 Priority: 1024
 Password-Type: Primary
 Password:
-	requisite	pam_pwhistory.so remember=24 enforce_for_root try_first_pass use_authtok" 0644
+	requisite	pam_pwhistory.so remember=$(param remember 24) enforce_for_root try_first_pass use_authtok" 0644
     pam_update pwhistory
 }
 FIX[pwhistory]="Adds a pam_pwhistory profile (remember=24, enforce_for_root) and enables it."
@@ -1581,11 +1794,22 @@ FIX[pam_hash]="Switches pam_unix to yescrypt hashing."
 audit_x_inactive() {
     local v
     v=$(useradd -D 2>/dev/null | awk -F= '/^INACTIVE/{print $2}')
+    local ov=${OVR[$CUR_ID:inactive]:-}
+    if [[ -n $ov ]]; then
+        if [[ $v != "$ov" ]]; then DETAIL="INACTIVE=${v:-unset}, your value $ov is not applied yet"; return 1; fi
+        if ((ov > 45)); then CUSTOM=1; DETAIL="INACTIVE=$ov days is your own value, above the 45 that CIS asks"; return 1; fi
+    fi
     if [[ $v =~ ^[0-9]+$ ]] && ((v <= 45)); then DETAIL="INACTIVE=$v days"; return 0; fi
     DETAIL="INACTIVE=${v:-unset}"
     return 1
 }
-apply_x_inactive() { do_cmd "lock accounts 45 days after password expiry" useradd -D -f 45; }
+apply_x_inactive() {
+    local old v
+    v=$(param inactive 45)
+    old=$(useradd -D 2>/dev/null | awk -F= '/^INACTIVE/{print $2}')
+    undo_with "useradd -D -f ${old:--1}"
+    do_cmd "lock accounts $v days after password expiry" useradd -D -f "$v"
+}
 FIX[inactive]="Runs 'useradd -D -f 45' so expired accounts lock after 45 days (new accounts)."
 audit_x_pw_future() {
     local now u bad=()
@@ -1670,7 +1894,11 @@ apply_x_sys_shell() {
     local shells u s nl
     nl=$(command -v nologin || echo /usr/sbin/nologin)
     shells=" $(valid_shells | paste -sd' ') "
-    while IFS=: read -r u s; do [[ $shells == *" $s "* ]] && do_cmd "set nologin for $u" usermod -s "$nl" "$u"; done < <(sys_accounts)
+    while IFS=: read -r u s; do
+        [[ $shells == *" $s "* ]] || continue
+        undo_with "usermod -s $s $u"
+        do_cmd "set nologin for $u" usermod -s "$nl" "$u"
+    done < <(sys_accounts)
     return 0
 }
 FIX[sys_shell]="Sets the shell of system accounts (UID < UID_MIN, except root/sync/halt/shutdown) to nologin."
@@ -1692,7 +1920,7 @@ apply_x_sys_locked() {
     while IFS=: read -r u _ _ _ _ _ s; do
         [[ $u == root || $shells == *" $s "* ]] && continue
         st=$(passwd -S "$u" 2>/dev/null | awk '{print $2}')
-        [[ $st == L ]] || do_cmd "lock $u" usermod -L "$u"
+        [[ $st == L ]] || { undo_with "usermod -U $u"; do_cmd "lock $u" usermod -L "$u"; }
     done </etc/passwd
     return 0
 }
@@ -1705,7 +1933,15 @@ audit_x_nologin_shells() {
 apply_x_nologin_shells() { write_file /etc/shells "$(grep -v '/nologin' /etc/shells)"; }
 FIX[nologin_shells]="Removes nologin entries from /etc/shells."
 audit_x_tmout() {
-    local f
+    local f ov=${OVR[$CUR_ID:tmout]:-} now
+    if [[ -n $ov ]]; then
+        now=$(tmout_now)
+        if [[ $now != "$ov" ]]; then DETAIL="idle timeout ${now:-not set}, your value $ov s is not applied yet"; return 1; fi
+        if ((ov <= 900)); then DETAIL="TMOUT=$ov (your value)"; return 0; fi
+        CUSTOM=1
+        DETAIL="TMOUT=$ov is your own value, above the 900 that CIS asks"
+        return 1
+    fi
     for f in /etc/profile /etc/profile.d/*.sh /etc/bash.bashrc; do
         [[ -r $f ]] || continue
         if grep -Eq '^\s*([^#]*;\s*)?TMOUT=([1-9][0-9]?|[1-8][0-9]{2}|900)\b' "$f" && grep -Eq '^\s*([^#]*;\s*)?readonly\s+TMOUT\b' "$f" &&
@@ -1722,7 +1958,7 @@ apply_x_tmout() {
 # CIS: close idle interactive shells after 15 minutes
 case \$(readonly -p 2>/dev/null) in
   *\" TMOUT=\"*) ;;
-  *) TMOUT=900
+  *) TMOUT=$(param tmout 900)
      readonly TMOUT
      export TMOUT ;;
 esac" 0644
@@ -1901,6 +2137,7 @@ apply_x_aide_init() {
     apt_install aide aide-common || return 1
     if [[ -s /var/lib/aide/aide.db ]]; then note "  = baseline already exists — not overwritten"; return 0; fi
     note "  ⏳ building the AIDE baseline (this can take several minutes)"
+    undo_none # the database is harmless to keep
     do_cmd "build AIDE baseline" aideinit -y -f
 }
 FIX[aide_init]="Installs AIDE and builds the baseline database (never overwrites an existing one)."
@@ -1946,7 +2183,7 @@ audit_x_ww() {
 apply_x_ww() {
     local f
     for f in "${FS_WWF[@]}"; do set_mode "$f" "$(printf '%o' $((8#$(stat -c %a "$f") & ~8#002)))"; done
-    for f in "${FS_WWD[@]}"; do backup_meta "$f"; do_cmd "sticky bit on $f" chmod +t "$f"; done
+    for f in "${FS_WWD[@]}"; do backup_meta "$f"; undo_none; do_cmd "sticky bit on $f" chmod +t "$f"; done
 }
 FIX[ww]="Removes world-write from files and adds the sticky bit to world-writable directories."
 audit_x_unowned() {
@@ -2111,7 +2348,7 @@ destemail = $ADMIN_EMAIL
 enabled = true
 port    = ${ports// /,}
 backend = systemd" 0640
-    svc_enable_now fail2ban && do_cmd "reload fail2ban" fail2ban-client reload
+    svc_enable_now fail2ban && { undo_none; do_cmd "reload fail2ban" fail2ban-client reload; }
 }
 FIX[fail2ban]="Installs Fail2Ban with an sshd jail (systemd journal backend, 5 tries → 1 h ban)."
 audit_x_clamav() {
@@ -2261,6 +2498,7 @@ apply_x_lock_root() {
         note "  ✘ refusing: no non-root admin with sudo rights detected"
         return 1
     fi
+    undo_with "passwd -u root" # root had a usable password before, so unlocking restores exactly that
     do_cmd "lock root password" passwd -l root
 }
 FIX[lock_root]="Locks root's password after confirming you have a sudo-capable admin account."
@@ -2655,7 +2893,7 @@ apply_x_remote_log() {
     if pkg_installed ufw && { [[ $UFW_OUTGOING == deny ]] || grep -Eqs '^DEFAULT_OUTPUT_POLICY="(DROP|REJECT)"' /etc/default/ufw; }; then
         local p=$REMOTE_LOG_PROTO
         [[ $p == tls ]] && p=tcp
-        do_cmd "allow logs out to port $REMOTE_LOG_PORT/$p" ufw allow out "$REMOTE_LOG_PORT/$p" comment 'remote logging (cis-hardening)'
+        ufw_rule "allow logs out to port $REMOTE_LOG_PORT/$p" allow out "$REMOTE_LOG_PORT/$p" comment 'remote logging (cis-hardening)'
     fi
     [[ $REMOTE_LOG_PROTO == tls ]] || note "  ℹ $REMOTE_LOG_PROTO sends logs unencrypted — use it only on a trusted network, or choose tls"
     flag rsyslog
@@ -2683,7 +2921,7 @@ reg() {
     local i=${#C_ID[@]}
     C_ID[i]=$1 C_SEC[i]=$2 C_LVL[i]=$3 C_PROF[i]=$4 C_KIND[i]=$5 C_ARGS[i]=$6
     C_TITLE[i]=$7 C_RISK[i]=${8:-} C_DESC[i]=${9:-}
-    C_STATUS[i]=unknown C_DETAIL[i]="" C_SEL[i]=0 C_INUSE[i]=0 C_PHASE[i]=5
+    C_STATUS[i]=unknown C_DETAIL[i]="" C_SEL[i]=0 C_INUSE[i]=0 C_PHASE[i]=5 C_CUSTOM[i]=0
 }
 phase() { C_PHASE[${#C_ID[@]} - 1]=$1; } # execution order tweak for the last registered control
 
@@ -2985,6 +3223,704 @@ ctl_fix() {
 }
 
 # =================================================================================
+#  State kept between runs: history, /etc snapshots, what each control changed
+#  (for undoing one setting), packages added or removed, and your own values.
+# =================================================================================
+SNAP_DIR=/root/cis-hardening-backups # full copies of /etc, one per apply
+SNAP_KEEP=10
+F_HISTORY=$STATE_DIR/history
+F_PKGDB=$STATE_DIR/packages
+CHG_DIR=$STATE_DIR/changes
+SNAPSHOT=""
+CUR_ID=""  # control being audited or applied
+CUSTOM=0   # set by an audit when the value is the user's own and outside the CIS range
+UNDO_ID=""
+C_CUSTOM=()
+
+state_init() { mkdir -p "$CHG_DIR" && chmod 700 "$STATE_DIR"; }
+prev_run() { [[ -s $F_HISTORY ]]; } # has this script changed this machine before?
+ctl_index() { # id → CI (or -1)
+    local i
+    CI=-1
+    for ((i = 0; i < NCTL; i++)); do [[ ${C_ID[i]} == "$1" ]] && { CI=$i; return 0; }; done
+    return 1
+}
+stamp_h() { # 20261212-141500 → SH "12 Dec 2026 14:15"
+    local s=$1
+    SH=$(date -d "${s:0:4}-${s:4:2}-${s:6:2} ${s:9:2}:${s:11:2}" '+%-d %b %Y %H:%M' 2>/dev/null) || SH=$s
+}
+
+# ---- snapshots --------------------------------------------------------------------
+take_snapshot() { # full /etc and the package list, compressed, before anything is changed → SNAPSHOT
+    SNAPSHOT=""
+    ((DRY_RUN)) && return 0
+    mkdir -p "$SNAP_DIR" && chmod 700 "$SNAP_DIR" || return 1
+    local f="$SNAP_DIR/cis-hardening-v$APP_VERSION-$RUN_ID.tar.gz" rc
+    dpkg-query -W -f='${Package}\t${Version}\t${db:Status-Abbrev}\n' >"$RUN_DIR/packages-before.txt" 2>/dev/null
+    (
+        umask 077
+        tar -czpf "$f" --ignore-failed-read -C / etc -C "$RUN_DIR" packages-before.txt 2>>"$RUN_LOG"
+    )
+    rc=$?
+    # 1 only means a file changed while it was being read
+    if ((rc > 1)) || [[ ! -s $f ]]; then logline "snapshot failed (tar exit $rc)"; return 1; fi
+    chmod 600 "$f"
+    SNAPSHOT=$f
+    logline "snapshot $f"
+    prune_snapshots
+    return 0
+}
+list_snapshots() { # → SNAPS[] oldest first
+    local f
+    SNAPS=()
+    mapfile -t SNAPS < <(for f in "$SNAP_DIR"/cis-hardening-v*.tar.gz; do
+        [[ $f =~ ([0-9]{8}-[0-9]{6})\.tar\.gz$ ]] && printf '%s %s\n' "${BASH_REMATCH[1]}" "$f"
+    done | sort | cut -d' ' -f2-)
+}
+prune_snapshots() { # keep the oldest (the machine before this script first ran) and the newest SNAP_KEEP-1
+    local n k f
+    list_snapshots
+    n=${#SNAPS[@]}
+    ((n > SNAP_KEEP)) || return 0
+    for ((k = 1; k < n - (SNAP_KEEP - 1); k++)); do
+        f=${SNAPS[k]}
+        [[ $f == "$SNAP_DIR"/cis-hardening-v*.tar.gz ]] || continue
+        rm -f -- "$f" && logline "old snapshot removed: $f"
+    done
+}
+
+# ---- history ------------------------------------------------------------------------
+# fields: run-id kind profile ok failed score-before score-after version snapshot summary
+history_add() {
+    ((DRY_RUN)) && return 0
+    state_init
+    printf '%s\n' "$RUN_ID$US$1${US}L$PROFILE_LVL$PROFILE_TYPE$US$2$US$3$US$4$US$5$US$APP_VERSION$US$SNAPSHOT$US$6" >>"$F_HISTORY"
+    chmod 600 "$F_HISTORY"
+}
+last_apply() { # → LA_ID LA_PROFILE LA_OK LA_BEFORE LA_AFTER (the most recent apply), returns 1 if none
+    local id kind prof ok err b a rest
+    LA_ID=""
+    [[ -r $F_HISTORY ]] || return 1
+    while IFS=$US read -r id kind prof ok err b a rest; do
+        [[ $kind == apply ]] && LA_ID=$id LA_PROFILE=$prof LA_OK=$ok LA_BEFORE=$b LA_AFTER=$a
+    done <"$F_HISTORY"
+    [[ -n $LA_ID ]]
+}
+profile_name() { # L2S → "Level 2 · Server"
+    local t=Server
+    [[ ${1:2:1} == W ]] && t=Workstation
+    echo "Level ${1:1:1} · $t"
+}
+
+# ---- what each control changed --------------------------------------------------------
+commit_journals() { # after a run: file every control's journal under that control, and note the packages
+    ((DRY_RUN)) && return 0
+    local j id d t a m list pv
+    state_init
+    for j in "$RUN_DIR"/journal/*.j; do
+        [[ -s $j ]] || continue
+        id=${j##*/}
+        id=${id%.j}
+        while IFS=$US read -r t a m list; do
+            [[ $t == P ]] || continue
+            for pv in $list; do pkgdb_note "$a" "${pv%%=*}" "${pv#*=}" "$id" "$m"; done
+        done <"$j"
+        # keep a record only if a file, a permission or a reversible command changed (packages are tracked apart)
+        if grep -qE "^(D|M|X)${US}|^C${US}[012]${US}" "$j"; then
+            d=$CHG_DIR/$id/$RUN_ID
+            mkdir -p "$d" && cp "$j" "$d/journal"
+            for a in "$RUN_DIR"/journal/"$id".j.*.diff; do cp "$a" "$d/"; done
+        fi
+    done
+}
+changed_ids() { # → CHANGED[] control ids that have recorded changes, in registry order
+    local i
+    CHANGED=()
+    for ((i = 0; i < NCTL; i++)); do [[ -d $CHG_DIR/${C_ID[i]} ]] && CHANGED+=("${C_ID[i]}"); done
+}
+change_info() { # id → CH_FILES CH_CMDS CH_STUCK CH_WHEN CH_UNDOABLE (0 none, 1 fully, 2 partly)
+    local id=$1 run t a rest
+    CH_FILES=0 CH_CMDS=0 CH_STUCK=0 CH_WHEN="" CH_UNDOABLE=0
+    for run in "$CHG_DIR/$id"/*/; do
+        run=${run%/}
+        [[ -f $run/journal ]] || continue
+        CH_WHEN=${run##*/}
+        while IFS=$US read -r t a rest; do
+            case $t in
+                D | M) ((CH_FILES++)) ;;
+                C) case $a in 1 | 2) ((CH_CMDS++)) ;; 0) ((CH_STUCK++)) ;; esac ;;
+            esac
+        done <"$run/journal"
+    done
+    if ((CH_FILES + CH_CMDS)); then CH_UNDOABLE=1; ((CH_STUCK)) && CH_UNDOABLE=2; fi
+    return 0
+}
+drop_records_from() { # run-id — forget the per-setting records of that run and every later one (restored away)
+    local d
+    for d in "$CHG_DIR"/*/*/; do
+        d=${d%/}
+        [[ $d == "$CHG_DIR"/?*/?* ]] || continue
+        [[ ${d##*/} < $1 ]] || rm -rf -- "$d"
+    done
+    for d in "$CHG_DIR"/*/; do rmdir "$d" 2>/dev/null; done
+    return 0
+}
+drop_records_of() { # run-id — forget the per-setting records of exactly that run
+    local d
+    for d in "$CHG_DIR"/*/"$1"/; do
+        d=${d%/}
+        [[ $d == "$CHG_DIR"/?*/?* ]] && rm -rf -- "$d"
+    done
+    for d in "$CHG_DIR"/*/; do rmdir "$d" 2>/dev/null; done
+    return 0
+}
+
+# ---- undo one setting -------------------------------------------------------------------
+changed_later_by() { # path line → prints the id of another control whose later change removed that line
+    local d j t p e rest
+    for d in "$CHG_DIR"/*/*/; do
+        [[ $d == "$CHG_DIR/$UNDO_ID/"* ]] && continue
+        j=$d/journal
+        [[ -f $j ]] || continue
+        while IFS=$US read -r t p _ _ _ e; do
+            [[ $t == D && $p == "$1" ]] || continue
+            if grep -qxF -- "-$2" "$d/$e" 2>/dev/null; then basename "$(dirname "$d")"; return 0; fi
+        done <"$j"
+    done
+    return 1
+}
+block_at() { # position first-index length  (compares cur[] with BLK[]) → 0 if the block sits there
+    local p=$1 s=$2 l=$3 j
+    ((p >= 0 && p + l <= ${#cur[@]})) || return 1
+    for ((j = 0; j < l; j++)); do [[ ${cur[p + j]} == "${BLK[s + j]}" ]] || return 1; done
+    return 0
+}
+block_find() { # first-index length → BP (position of the block in cur[], -1 if absent)
+    local s=$1 l=$2 p
+    BP=-1
+    for ((p = 0; p + l <= ${#cur[@]}; p++)); do
+        block_at "$p" "$s" "$l" && { BP=$p; return 0; }
+    done
+    return 1
+}
+# reverse_file path existed mode owner diff — takes the lines a control added back out and puts
+# the ones it removed back in, leaving every other line of the file alone.
+reverse_file() {
+    local f=$1 existed=$2 mode=$3 own=$4 df=$5 src line k=-1 pos al rl other
+    local -a cur=() BLK=() HN=() RS=() RL=() AS=() AL=() REM=() ADD=()
+    local re='^@@ -([0-9]+)(,([0-9]+))? \+([0-9]+)(,([0-9]+))? @@'
+    [[ -r $df ]] || { note "  ✘ the record of what changed in $f is missing"; return 1; }
+    src=$(planned_src "$f")
+    if ((existed)) && [[ ! -e $src ]]; then
+        note "  = $f no longer exists (removed with its package) — nothing to put back"
+        return 0
+    fi
+    [[ -f $src ]] && mapfile -t cur <"$src"
+    while IFS= read -r line; do
+        if [[ $line =~ $re ]]; then
+            ((k++))
+            HN[k]=${BASH_REMATCH[4]} RS[k]=${#REM[@]} RL[k]=0 AS[k]=${#ADD[@]} AL[k]=0
+        elif ((k >= 0)); then
+            case $line in
+                -*) REM+=("${line:1}"); ((RL[k]++)) ;;
+                +*) ADD+=("${line:1}"); ((AL[k]++)) ;;
+            esac
+        fi
+    done <"$df"
+    for (( ; k >= 0; k--)); do # bottom up, so earlier line numbers stay valid
+        al=${AL[k]} rl=${RL[k]}
+        if ((al > 0)); then
+            BLK=("${ADD[@]}")
+            pos=$((HN[k] - 1))
+            block_at "$pos" "${AS[k]}" "$al" || { block_find "${AS[k]}" "$al"; pos=$BP; }
+            if ((pos < 0)); then
+                if other=$(changed_later_by "$f" "${ADD[AS[k]]}"); then
+                    note "  ✘ $f: control $other changed the same line afterwards — undo $other first"
+                    return 1
+                fi
+                BLK=("${REM[@]}")
+                if ((rl == 0)); then
+                    note "  ⚠ $f: a line this script added was changed or removed since — left as it is now"
+                    continue
+                fi
+                if block_find "${RS[k]}" "$rl"; then continue; fi # already as it was
+                note "  ✘ $f was edited since (by hand or by a package update) — this part cannot be undone automatically"
+                return 1
+            fi
+            cur=("${cur[@]:0:pos}" "${REM[@]:RS[k]:rl}" "${cur[@]:pos+al}")
+        else
+            BLK=("${REM[@]}")
+            block_find "${RS[k]}" "$rl" && continue # the lines are already back
+            pos=${HN[k]}
+            ((pos > ${#cur[@]})) && pos=${#cur[@]}
+            cur=("${cur[@]:0:pos}" "${REM[@]:RS[k]:rl}" "${cur[@]:pos}")
+        fi
+    done
+    local content="" nonblank=0
+    for line in "${cur[@]}"; do
+        content+=$line$'\n'
+        [[ $line =~ [^[:space:]] ]] && nonblank=1
+    done
+    if ((!nonblank)) && { ((!existed)) || created_by_script "$f"; }; then remove_file "$f"; return; fi # we created it and nothing else is left in it
+    if [[ -e $f ]]; then write_file "$f" "$content"; else write_file "$f" "$content" "$mode" "$own"; fi
+}
+undo_control() { # control-id — reverses everything recorded for it, newest run first
+    local id=$1 base=$CHG_DIR/$1 run t a b c d e rc=0 stuck=0
+    local -a last=()
+    UNDO_ID=$id
+    [[ -d $base ]] || { note "  = nothing is recorded for $id"; return 0; }
+    JOURNAL_OFF=1
+    while IFS= read -r run; do
+        [[ -f $base/$run/journal ]] || continue
+        while IFS=$US read -r t a b c d e; do
+            case $t in
+                D) reverse_file "$a" "$b" "$c" "$d" "$base/$run/$e" || rc=1 ;;
+                M) if [[ -e $a ]]; then set_mode "$a" "$b"; set_owner "$a" "$c"; fi ;;
+                C)
+                    case $a in
+                        1) do_cmd "undo: $c" bash -c "$b" || rc=1 ;;
+                        2) last+=("$b") ;;
+                        0) note "  ⚠ not reversed automatically: $c"; stuck=1 ;;
+                    esac ;;
+                X) flag "$a" ;;
+                P) note "  ℹ packages stay as they are ($a: ${c//=*/}) — see Restore → Packages" ;;
+            esac
+        done < <(tac "$base/$run/journal")
+    done < <(ls -1r "$base")
+    for b in "${last[@]}"; do do_cmd "undo: regenerate" bash -c "$b" || rc=1; done
+    JOURNAL_OFF=0
+    if ((rc == 0 && !DRY_RUN)); then
+        mkdir -p "$RUN_DIR/undone" && mv "$base" "$RUN_DIR/undone/$id"
+        for a in "${!OVR[@]}"; do [[ $a == "$id:"* ]] && unset "OVR[$a]"; done # your own value goes with it
+    fi
+    ((stuck)) && note "  ⚠ some steps of $id cannot be reversed by the script; the rest was undone"
+    return $rc
+}
+undo_one() { # index — one step of an undo run (mirrors apply_one)
+    local i=$1
+    PLAN_FILE=$RUN_DIR/plan/$(printf '%04d' "$i").txt
+    : >"$PLAN_FILE"
+    note "▶ ${C_ID[i]}  undo: ${C_TITLE[i]}"
+    logline "── undo ${C_ID[i]} ${C_TITLE[i]}"
+    CUR_ID=${C_ID[i]}
+    JOURNAL=""
+    local rc
+    undo_control "${C_ID[i]}"
+    rc=$?
+    if ((rc)); then
+        grep -q '✘' "$PLAN_FILE" || note "  ✘ the undo reported a failure (exit code $rc)"
+        sed -i '1s/^▶/✘/' "$PLAN_FILE"
+    elif [[ $(wc -l <"$PLAN_FILE") -le 1 ]]; then
+        note "  = nothing to undo: the system no longer has this change"
+    fi
+    return $rc
+}
+
+# ---- packages the script added or removed ------------------------------------------------
+# fields: removed|installed  package  version  run-id  control-id  keep|purge|-
+pkgdb_drop() { # action package
+    [[ -f $F_PKGDB ]] || return 0
+    local tmp
+    tmp=$(mktemp "$STATE_DIR/.pk.XXXXXX") || return 1
+    grep -v "^$1$US$2$US" "$F_PKGDB" >"$tmp"
+    mv -f "$tmp" "$F_PKGDB"
+}
+pkgdb_has() { [[ -f $F_PKGDB ]] && grep -q "^$1$US$2$US" "$F_PKGDB"; }
+pkgdb_note() { # install|remove package version control mode
+    local act=$1 p=$2
+    state_init
+    if [[ $act == install ]]; then
+        if pkgdb_has removed "$p"; then pkgdb_drop removed "$p"; return 0; fi # back as it was
+        pkgdb_has installed "$p" || printf '%s\n' "installed$US$p$US$3$US$RUN_ID$US$4$US-" >>"$F_PKGDB"
+    else
+        if pkgdb_has installed "$p"; then pkgdb_drop installed "$p"; return 0; fi
+        pkgdb_drop removed "$p"
+        printf '%s\n' "removed$US$p$US$3$US$RUN_ID$US$4$US$5" >>"$F_PKGDB"
+    fi
+    chmod 600 "$F_PKGDB"
+}
+pkg_available() { # package → 0 if apt can install it now
+    local c
+    c=$(apt-cache policy "$1" 2>/dev/null | awk '/Candidate:/{print $2}')
+    [[ -n $c && $c != "(none)" ]]
+}
+PKG_PROTECT=" sudo openssh-server systemd apparmor " # never offered for removal
+# → PK_ACT[] PK_NAME[] PK_VER[] PK_RUN[] PK_CTL[] PK_MODE[] PK_OK[] PK_WHY[]
+pkg_list() {
+    local act p ver run ctl mode
+    PK_ACT=() PK_NAME=() PK_VER=() PK_RUN=() PK_CTL=() PK_MODE=() PK_OK=() PK_WHY=()
+    [[ -r $F_PKGDB ]] || return 0
+    load_pkgs
+    while IFS=$US read -r act p ver run ctl mode; do
+        [[ -n $p ]] || continue
+        local ok=1 why=""
+        if [[ $act == removed ]]; then
+            pkg_installed "$p" && continue # someone put it back already
+            if ! pkg_available "$p"; then ok=0 why="no longer in your package sources"; fi
+            [[ $mode == purge && $ok == 1 ]] && why="was removed permanently: it comes back with default settings"
+        else
+            pkg_installed "$p" || continue # already gone
+            if [[ $PKG_PROTECT == *" $p "* ]]; then ok=0 why="needed to manage this machine"; fi
+        fi
+        PK_ACT+=("$act") PK_NAME+=("$p") PK_VER+=("$ver") PK_RUN+=("$run") PK_CTL+=("$ctl") PK_MODE+=("$mode") PK_OK+=("$ok") PK_WHY+=("$why")
+    done <"$F_PKGDB"
+}
+# settings that only make sense while a package is installed (besides the ones that installed it)
+declare -A PKG_DEP=(
+    [ufw]="4.1.*" [auditd]="6.2.*" [aide]="6.3.*" [aide-common]="6.3.*"
+    [libpam-pwquality]="5.3.1 5.3.3.2.*" [libpam-google-authenticator]="5.1.2FA"
+)
+pkg_dep_match() { # package control-id → 0 if that setting depends on the package
+    local g
+    local -a globs=()
+    read -ra globs <<<"${PKG_DEP[$1]:-}"
+    for g in "${globs[@]}"; do
+        # shellcheck disable=SC2053
+        [[ $2 == $g ]] && return 0
+    done
+    return 1
+}
+pkg_users() { # package → PU[] ids of changed controls that installed it or depend on it, last one first
+    local d j k id g hit
+    local -a globs=()
+    PU=()
+    changed_ids
+    for ((k = ${#CHANGED[@]} - 1; k >= 0; k--)); do
+        id=${CHANGED[k]} d=$CHG_DIR/${CHANGED[k]} hit=0
+        read -ra globs <<<"${PKG_DEP[$1]:-}" # read, not word-splitting: the patterns must not be matched against files
+        for g in "${globs[@]}"; do
+            # shellcheck disable=SC2053
+            [[ $id == $g ]] && hit=1
+        done
+        if ((!hit)); then
+            for j in "$d"/*/journal; do
+                if awk -F"$US" -v p="$1" '$1 == "P" && $2 == "install" { n = split($4, a, " "); for (i = 1; i <= n; i++) { split(a[i], b, "="); if (b[1] == p) f = 1 } } END { exit !f }' "$j"; then
+                    hit=1
+                    break
+                fi
+            done
+        fi
+        ((hit)) && PU+=("$id")
+    done
+    return 0
+}
+PLAN_SEQ=0
+pkg_reinstall() { # package — put back a package the script removed
+    PLAN_FILE=$RUN_DIR/plan/$(printf '%04d' $((++PLAN_SEQ))).txt
+    : >"$PLAN_FILE"
+    note "▶ reinstall $1"
+    JOURNAL=""
+    unset "PKG[$1]"
+    if apt_install "$1"; then
+        ((DRY_RUN)) || pkgdb_drop removed "$1"
+        return 0
+    fi
+    sed -i '1s/^▶/✘/' "$PLAN_FILE"
+    return 1
+}
+pkg_uninstall() { # package — remove a package the script installed, after undoing the settings that need it
+    local p=$1 id rc=0 q
+    local PKG_REMOVAL=purge # a package this script added goes completely, with its configuration
+    PLAN_FILE=$RUN_DIR/plan/$(printf '%04d' $((++PLAN_SEQ))).txt
+    : >"$PLAN_FILE"
+    note "▶ remove $p"
+    JOURNAL=""
+    pkg_users "$p"
+    for id in "${PU[@]}"; do
+        note "  ▸ first undoing $id, which uses $p"
+        undo_control "$id" || rc=1
+    done
+    if ((rc)); then
+        note "  ✘ a setting that uses $p could not be undone — the package was left installed"
+        sed -i '1s/^▶/✘/' "$PLAN_FILE"
+        return 1
+    fi
+    PKG[$p]=1
+    if apt_remove "$p"; then
+        if ((!DRY_RUN)); then
+            pkgdb_drop installed "$p"
+            load_pkgs
+            while IFS=$US read -r id q _; do # anything apt took out with it is no longer "installed by this script"
+                [[ $id == installed && -n $q ]] && ! pkg_installed "$q" && pkgdb_drop installed "$q"
+            done < <(cat "$F_PKGDB" 2>/dev/null)
+            note "  ℹ libraries that came with $p stay until you run: apt autoremove"
+        fi
+        return 0
+    fi
+    sed -i '1s/^▶/✘/' "$PLAN_FILE"
+    return 1
+}
+
+# ---- restoring from a snapshot -----------------------------------------------------------
+touched_paths() { # every path under /etc that any run of this script changed → stdout
+    local m
+    for m in "$BACKUP_ROOT"/run-*/manifest; do cut -f2 "$m"; done | grep '^/etc/' | sort -u
+}
+created_by_script() { # path → 0 if a run of this script created the file (it did not exist before that run)
+    local m
+    for m in "$BACKUP_ROOT"/run-*/manifest; do grep -qxF "0"$'\t'"$1" "$m" && return 0; done
+    return 1
+}
+reload_services() {
+    sysctl --system >/dev/null 2>&1
+    if /usr/sbin/sshd -t 2>/dev/null; then systemctl reload ssh 2>/dev/null || systemctl reload sshd 2>/dev/null; fi
+    have augenrules && augenrules --load >/dev/null 2>&1
+    systemctl try-restart rsyslog 2>/dev/null
+    systemctl restart systemd-journald 2>/dev/null
+    return 0
+}
+restore_snapshot() { # file all(0|1) — all=0: only the files this script changed; all=1: the whole of /etc
+    local snap=$1 all=$2 list members f n=0 gone=0 stamp grub=$2
+    [[ -r $snap ]] || { say "${RED}✘ snapshot not found: $snap${R}"; return 1; }
+    list=$(mktemp) members=$(mktemp)
+    tar -tzf "$snap" >"$list" 2>/dev/null || { say "${RED}✘ cannot read $snap${R}"; rm -f "$list" "$members"; return 1; }
+    say "${BLD}Restoring from ${snap##*/}${R}"
+    if ((all)); then
+        tar -xzpf "$snap" -C / etc && say "  ${GRN}✔${R} the whole of /etc was put back as it was in the snapshot"
+        n=$(grep -c '^etc/' "$list")
+    else
+        while IFS= read -r f; do
+            if grep -qxF "${f#/}" "$list"; then
+                printf '%s\n' "${f#/}" >>"$members"
+            elif grep -qxF "${f#/}/" "$list"; then
+                printf '%s/\n' "${f#/}" >>"$members" # a directory: only its permissions and owner are put back
+            elif [[ -e $f ]]; then
+                # not in the snapshot: delete it only if this script created it and no package owns it
+                if created_by_script "$f" && ! dpkg -S "$f" >/dev/null 2>&1; then
+                    rm -f -- "$f" && say "  ${GRN}✔${R} removed  $f (created by this script after the snapshot)" && ((gone++))
+                else
+                    say "  ${GRY}· kept     $f (not in the snapshot, but it belongs to a package or was not created by this script)${R}"
+                fi
+            fi
+        done < <(touched_paths)
+        if [[ -s $members ]]; then
+            local tmpd m same=0
+            tmpd=$(mktemp -d /tmp/cis-snap.XXXXXX) || { rm -f "$list" "$members"; return 1; }
+            tar -xzpf "$snap" -C "$tmpd" --no-recursion -T "$members" 2>/dev/null
+            while IFS= read -r m; do
+                m=${m%/}
+                [[ -e $tmpd/$m || -L $tmpd/$m ]] || continue
+                if [[ -d $tmpd/$m && ! -L $tmpd/$m ]]; then
+                    [[ -d /$m ]] || continue
+                    if [[ $(stat -c '%a %u:%g' "$tmpd/$m") != "$(stat -c '%a %u:%g' "/$m")" ]]; then
+                        chown --reference="$tmpd/$m" "/$m" && chmod --reference="$tmpd/$m" "/$m" &&
+                            say "  ${GRN}✔${R} restored /$m (permissions)" && ((n++))
+                    else ((same++)); fi
+                elif [[ -f /$m && ! -L /$m && ! -L $tmpd/$m ]] && cmp -s "$tmpd/$m" "/$m" &&
+                    [[ $(stat -c '%a %u:%g' "$tmpd/$m") == "$(stat -c '%a %u:%g' "/$m")" ]]; then
+                    ((same++))
+                else
+                    mkdir -p "/${m%/*}" && cp -a --remove-destination "$tmpd/$m" "/$m.cis-new" && mv -f "/$m.cis-new" "/$m" &&
+                        say "  ${GRN}✔${R} restored /$m" && ((n++))
+                    [[ $m == etc/default/grub* ]] && grub=1
+                fi
+            done <"$members"
+            rm -rf -- "$tmpd"
+            ((same)) && say "  ${GRY}· $same other file(s) this script once changed already match the snapshot${R}"
+        fi
+    fi
+    rm -f "$list" "$members"
+    [[ $snap =~ ([0-9]{8}-[0-9]{6})\.tar\.gz$ ]] && stamp=${BASH_REMATCH[1]} && drop_records_from "$stamp"
+    say ""
+    say "Reloading affected services…"
+    reload_services
+    ((grub)) && have update-grub && update-grub >/dev/null 2>&1
+    say "${GRN}${BLD}Restored $n file(s), removed $gone.${R} Packages are not changed by a snapshot restore."
+    say "A reboot is recommended if kernel modules, boot parameters or PAM settings were restored."
+    return 0
+}
+
+# ---- your own values for selected settings --------------------------------------------------
+declare -A OVR=() # "control-id:key" → value
+param() { echo "${OVR[$CUR_ID:$1]:-$2}"; } # the value to apply: yours if you set one, else the CIS value
+EP_GROUP=() EP_ID=() EP_KEY=() EP_LABEL=() EP_TYPE=() EP_UNIT=() EP_CIS=()
+ep() {
+    local n=${#EP_ID[@]}
+    EP_GROUP[n]=$1 EP_ID[n]=$2 EP_KEY[n]=$3 EP_LABEL[n]=$4 EP_TYPE[n]=$5 EP_UNIT[n]=$6 EP_CIS[n]=$7
+}
+register_params() {
+    ep ssh 5.1.13 logingracetime "Time allowed to log in" int:1:600 seconds "60 or less"
+    ep ssh 5.1.16 maxauthtries "Password attempts per connection" int:1:10 "" "4 or fewer"
+    ep ssh 5.1.17 maxsessions "Sessions per connection" int:1:100 "" "10 or fewer"
+    ep ssh 5.1.18 maxstartups "Waiting logins (start:rate:full)" 'text:^[0-9]{1,4}:[0-9]{1,3}:[0-9]{1,4}$' "" "10:30:60 or lower"
+    ep ssh 5.1.7 clientaliveinterval "Idle check every" int:1:3600 seconds "above 0"
+    ep ssh 5.1.7 clientalivecountmax "Missed idle checks before disconnect" int:1:20 "" "above 0"
+    ep ssh 5.1.20 permitrootlogin "Root login over SSH" choice:no,prohibit-password,yes "" "no"
+    ep ssh 5.1.8 disableforwarding "Block SSH forwarding and tunnels" choice:yes,no "" "yes"
+    ep pw 5.3.3.2.2 minlen "Minimum password length" int:6:128 characters "14 or more"
+    ep pw 5.3.3.2.3 minclass "Kinds of character required (of 4)" int:0:4 "" "3 or more"
+    ep pw 5.3.3.2.4 maxrepeat "Longest run of one character (aaa)" int:1:10 "" "3 or fewer"
+    ep pw 5.3.3.2.5 maxsequence "Longest sequence (abc, 123)" int:1:10 "" "3 or fewer"
+    ep pw 5.3.3.2.1 difok "Characters that must differ from the old password" int:0:32 "" "2 or more"
+    ep pw 5.3.3.1 deny "Failed logins before lockout" int:1:20 "" "5 or fewer"
+    ep pw 5.3.3.1 unlock_time "Lockout lasts" int:60:86400 seconds "900 or more"
+    ep pw 5.3.2.3 remember "Old passwords that cannot be reused" int:1:400 "" "24 or more"
+    ep pw 5.4.1.1 pass_max_days "Password expires after" int:1:99999 days "365 or fewer"
+    ep pw 5.4.1.2 pass_min_days "Days before a password can be changed again" int:0:365 days "1 or more"
+    ep pw 5.4.1.3 pass_warn_age "Warning before expiry" int:0:90 days "7 or more"
+    ep pw 5.4.1.5 inactive "Account locks after its password expired" int:0:365 days "45 or fewer"
+    ep time 5.4.3.2 tmout "Idle shell is closed after" int:60:86400 seconds "900 or less"
+    ep time 5.2.6 timestamp_timeout "sudo remembers your password for" int:0:60 minutes "15 or less"
+}
+ep_spec() { # param-index → ES_OP ES_WANT ES_DEFAULT ES_FILES (from the control it belongs to)
+    local n=$1 spec key op want line dflt files write header specs
+    ES_OP="" ES_WANT="" ES_DEFAULT="" ES_FILES=""
+    ctl_index "${EP_ID[n]}" || return 1
+    case ${C_KIND[CI]} in
+        sshd)
+            IFS=';' read -ra _sp <<<"${C_ARGS[CI]}"
+            for spec in "${_sp[@]}"; do
+                IFS='|' read -r key op want line <<<"$spec"
+                [[ $key == "${EP_KEY[n]}" ]] && ES_OP=$op ES_WANT=$want
+            done ;;
+        kv)
+            IFS='^' read -r files write header specs <<<"${C_ARGS[CI]}"
+            ES_FILES=$files
+            IFS=';' read -ra _sp <<<"$specs"
+            for spec in "${_sp[@]}"; do
+                IFS='|' read -r key op want line dflt <<<"$spec"
+                [[ ${key,,} == "${EP_KEY[n]}" ]] && ES_OP=$op ES_WANT=$want ES_DEFAULT=$dflt
+            done ;;
+        fn)
+            case ${EP_KEY[n]} in
+                tmout) ES_OP=le ES_WANT=900 ;; timestamp_timeout) ES_OP=le ES_WANT=15 ;;
+                remember) ES_OP=ge ES_WANT=24 ;; inactive) ES_OP=le ES_WANT=45 ;;
+            esac ;;
+    esac
+    return 0
+}
+tmout_now() { grep -hoE '^[[:space:]]*([^#]*;[[:space:]]*)?TMOUT=[0-9]+' /etc/profile /etc/profile.d/*.sh /etc/bash.bashrc 2>/dev/null | grep -oE '[0-9]+$' | tail -n 1; }
+sudo_timeout_now() { sudo_grep 'timestamp_timeout\s*=' | grep -oE 'timestamp_timeout\s*=\s*-?[0-9]+' | tail -n 1 | grep -oE -- '-?[0-9]+$'; }
+remember_now() { grep -E '^\s*password\s+\S+\s+pam_pwhistory\.so' /etc/pam.d/common-password 2>/dev/null | grep -oE 'remember=[0-9]+' | cut -d= -f2; }
+inactive_now() { useradd -D 2>/dev/null | awk -F= '/^INACTIVE/{print $2}'; }
+ep_current() { # param-index → EPV (the value in force now), EPN (note such as "default")
+    local n=$1
+    EPV="" EPN=""
+    ep_spec "$n" || return 1
+    case ${C_KIND[CI]} in
+        sshd)
+            EPV=${SSHD[${EP_KEY[n]}]:-}
+            [[ $EPV == without-password ]] && EPV=prohibit-password ;;
+        kv)
+            # shellcheck disable=SC2086
+            kv_effective "${EP_KEY[n]}" $ES_FILES
+            if ((KV_SET)); then EPV=$KV_VAL; else EPV=$ES_DEFAULT EPN="system default"; fi ;;
+        fn)
+            case ${EP_KEY[n]} in
+                tmout) EPV=$(tmout_now); [[ -n $EPV ]] || EPV="none" ;;
+                timestamp_timeout) EPV=$(sudo_timeout_now); [[ -n $EPV ]] || { EPV=15; EPN="system default"; } ;;
+                remember) EPV=$(remember_now); [[ -n $EPV ]] || EPV="none" ;;
+                inactive) EPV=$(inactive_now); [[ $EPV == -1 || -z $EPV ]] && EPV="never" ;;
+            esac ;;
+    esac
+    return 0
+}
+ep_valid() { # param-index value → 0 if it is an allowed value (EPM says why not)
+    local t=${EP_TYPE[$1]} v=$2 min max
+    EPM=""
+    case $t in
+        int:*)
+            IFS=: read -r _ min max <<<"$t"
+            [[ $v =~ ^[0-9]{1,6}$ ]] && ((v >= min && v <= max)) && return 0
+            EPM="Enter a whole number from $min to $max" ;;
+        choice:*)
+            [[ ",${t#choice:}," == *",$v,"* ]] && return 0
+            EPM="Choose one of: ${t#choice:}" ;;
+        text:*)
+            [[ $v =~ ${t#text:} ]] && return 0
+            EPM="That is not in the expected form" ;;
+    esac
+    return 1
+}
+ep_cis_ok() { # param-index value → 0 if the value satisfies the CIS check
+    local n=$1 v=${2,,}
+    ep_spec "$n" || return 0
+    case ${C_KIND[CI]} in
+        sshd)
+            local old=${SSHD[${EP_KEY[n]}]:-} rc
+            SSHD[${EP_KEY[n]}]=$v
+            sshd_check "${EP_KEY[n]}" "$ES_OP" "$ES_WANT"
+            rc=$?
+            SSHD[${EP_KEY[n]}]=$old
+            return $rc ;;
+        *) kv_check "$ES_OP" "$ES_WANT" "$v" ;;
+    esac
+}
+ovr_set() { # "id:key=value" → 0 if accepted
+    local a=$1 id key v n
+    [[ $a =~ ^([0-9A-Za-z.]+):([a-z_]+)=(.+)$ ]] || return 1
+    id=${BASH_REMATCH[1]} key=${BASH_REMATCH[2]} v=${BASH_REMATCH[3]}
+    for n in "${!EP_ID[@]}"; do
+        if [[ ${EP_ID[n]} == "$id" && ${EP_KEY[n]} == "$key" ]]; then
+            ep_valid "$n" "$v" || return 1
+            OVR[$id:$key]=$v
+            return 0
+        fi
+    done
+    return 1
+}
+
+# ---- text listings (command line) ---------------------------------------------------------
+cli_history() {
+    local id kind prof ok err b a ver snap sum
+    [[ -r $F_HISTORY ]] || { say "No previous runs on this machine."; return 0; }
+    printf '%s%-17s %-9s %-22s %-11s %-11s %s%s\n' "$BLD" "RUN ID" "KIND" "PROFILE" "CHANGES" "SCORE" "WHAT" "$R"
+    local chg score
+    while IFS=$US read -r id kind prof ok err b a ver snap sum; do
+        chg="$ok ok" score="$b%→$a%"
+        ((err)) && chg+=", $err ✘"
+        [[ $kind == restore ]] && chg="—" score="—"
+        [[ $kind == package ]] && score="—"
+        fit "$chg" 11
+        chg=$FIT
+        fit "$score" 11
+        score=$FIT
+        fit "$sum" 60
+        printf '%-17s %-9s %-22s %s %s %s\n' "$id" "$kind" "$(profile_name "$prof")" "$chg" "$score" "$FIT"
+    done <"$F_HISTORY"
+    say ""
+    say "Undo a whole run:      sudo ./$SCRIPT_NAME --restore RUN_ID"
+    list_snapshots
+    ((${#SNAPS[@]})) && say "Snapshots of /etc:     ${#SNAPS[@]} in $SNAP_DIR (restore with --restore-snapshot FILE)"
+    return 0
+}
+cli_list_changes() {
+    local id n=0 k mark
+    changed_ids
+    say "${BLD}Settings this script changed${R} (undo one with --undo ID)"
+    for id in "${CHANGED[@]}"; do
+        ctl_index "$id" || continue
+        change_info "$id"
+        stamp_h "$CH_WHEN"
+        case $CH_UNDOABLE in 1) mark="${GRN}can be undone${R}" ;; 2) mark="${YEL}partly: $CH_STUCK step(s) not reversible${R}" ;; *) mark="${GRY}cannot be undone automatically${R}" ;; esac
+        fit "${C_TITLE[CI]}" 46
+        printf '  %-10s %s  %-18s %s\n' "$id" "$FIT" "$SH" "$mark"
+        ((n++))
+    done
+    ((n)) || say "  none recorded"
+    for k in "${!OVR[@]}"; do say "  ${CYN}your own value${R}  $k = ${OVR[$k]}"; done
+    say ""
+    say "${BLD}Packages${R}"
+    pkg_list
+    ((${#PK_NAME[@]})) || say "  none added or removed by this script"
+    ((${#PK_NAME[@]})) && say "  ${GRY}put back with --reinstall-package NAME · remove with --remove-package NAME${R}"
+    for k in "${!PK_NAME[@]}"; do
+        if [[ ${PK_ACT[k]} == removed ]]; then
+            if ((PK_OK[k])); then
+                mark="${GRN}can be reinstalled${R}"
+                if [[ ${PK_MODE[k]} == purge ]]; then mark+="  ${GRY}(was removed permanently: comes back with default settings)${R}"
+                else mark+="  ${GRY}(configuration and data were kept)${R}"; fi
+            else mark="${GRY}cannot be reinstalled: ${PK_WHY[k]}${R}"; fi
+            printf '  removed    %-28s %-22s %s\n' "${PK_NAME[k]}" "${PK_VER[k]}" "$mark"
+        else
+            if ((PK_OK[k])); then mark="${GRN}can be removed${R}  ${GRY}(added by ${PK_CTL[k]})${R}"; else mark="${GRY}kept: ${PK_WHY[k]}${R}"; fi
+            printf '  installed  %-28s %-22s %s\n' "${PK_NAME[k]}" "${PK_VER[k]}" "$mark"
+        fi
+    done
+    return 0
+}
+
+# =================================================================================
 #  Engine
 # =================================================================================
 NCTL=0
@@ -2995,7 +3931,8 @@ DISK_LOW=()
 
 audit_one() {
     local i=$1 rc
-    DETAIL="" INUSE=0
+    DETAIL="" INUSE=0 CUSTOM=0
+    CUR_ID=${C_ID[i]}
     case ${C_KIND[i]} in
         fn)
             if declare -F "audit_x_${C_ARGS[i]}" >/dev/null; then "audit_x_${C_ARGS[i]}"; rc=$?; else DETAIL="no automated check"; rc=2; fi ;;
@@ -3014,6 +3951,7 @@ audit_one() {
     esac
     C_DETAIL[i]=$DETAIL
     C_INUSE[i]=$INUSE
+    C_CUSTOM[i]=$CUSTOM # failing only because of a value you chose: never pre-selected
 }
 
 prepare_facts() {
@@ -3055,6 +3993,7 @@ default_select() {
         fi
         in_profile "$i" || continue
         [[ -n ${C_RISK[i]} && ${C_INUSE[i]} == 1 ]] && continue
+        ((C_CUSTOM[i])) && continue
         C_SEL[i]=1
     done
 }
@@ -3095,6 +4034,12 @@ apply_one() {
     : >"$PLAN_FILE"
     note "▶ ${C_ID[i]}  ${C_TITLE[i]}"
     logline "── ${C_ID[i]} ${C_TITLE[i]}"
+    CUR_ID=${C_ID[i]}
+    JOURNAL=""
+    if ((!DRY_RUN)); then
+        mkdir -p "$RUN_DIR/journal"
+        JOURNAL=$RUN_DIR/journal/${C_ID[i]}.j # what this control changes, so it can be undone on its own
+    fi
     local rc
     case ${C_KIND[i]} in
         fn) "apply_x_${C_ARGS[i]}"; rc=$? ;;
@@ -3120,6 +4065,7 @@ restore_from_run() { # path — roll a single file back to its state before this
 finalize_run() {
     PLAN_FILE=$RUN_DIR/plan/9999.txt
     : >"$PLAN_FILE"
+    JOURNAL=""
     note "▶ Activate changes"
     ((DRY_RUN)) || write_file "$F_SETTINGS" "$(settings_text)" 0600
     if flagged initramfs && have update-initramfs; then do_cmd "rebuild initramfs" update-initramfs -u; REBOOT_NEEDED=1; fi
@@ -3186,6 +4132,10 @@ text_header() {
     say "${MAG}${BLD}  ◢◤ AUREUM CIS HARDENING v$APP_VERSION${R}  ${GRY}$1${R}"
     say "  ${GRY}host${R} $HOSTNAME  ${GRY}os${R} $OS_NAME  ${GRY}platform${R} $VIRT"
     say "  ${GRY}benchmark${R} $BENCHMARK  ${GRY}profile${R} $p"
+    if last_apply; then # this script has changed this machine before
+        stamp_h "$LA_ID"
+        say "  ${GRY}last run${R} $SH · $(profile_name "$LA_PROFILE") · $LA_OK applied · score $LA_BEFORE% → $LA_AFTER%  ${GRY}(--list-runs, --list-changes)${R}"
+    fi
     say ""
 }
 print_audit_report() {
@@ -3328,6 +4278,11 @@ cli_apply() {
         for w in "${risky[@]}"; do say "    ${YEL}⚠${R} $w"; done
     fi
     [[ -n ${SSH_CONNECTION:-} ]] && say "  ${YEL}You are connected over SSH — keep this session open until you have tested a new login.${R}"
+    removal_list
+    if [[ -n $REMOVALS ]]; then
+        if [[ $PKG_REMOVAL == purge ]]; then say "  ${YEL}Packages removed permanently (configuration and data deleted):${R} $REMOVALS"
+        else say "  Packages removed, configuration and data kept (change with --package-removal purge): $REMOVALS"; fi
+    fi
     space_preflight
     if ((${#SPACE_WARN[@]})); then
         say "  ${RED}${BLD}Disk space:${R}"
@@ -3338,18 +4293,23 @@ cli_apply() {
         [[ $ans == [yY]* ]] || { say "  Cancelled."; return 1; }
     fi
     new_run
+    local ok=0 bad=0
+    if take_snapshot; then say "  Snapshot of /etc saved: ${CYN}$SNAPSHOT${R}"
+    else say "  ${YEL}⚠ could not save a snapshot of /etc in $SNAP_DIR — each changed file is still backed up${R}"; fi
     selected_in_order
     for i in "${SEL_ORDER[@]}"; do
         ((cnt++))
         fit "${C_TITLE[i]}" 55
         printf '  [%3d/%d] %-10s %s ' "$cnt" "$NSEL" "${C_ID[i]}" "$FIT"
-        if apply_one "$i"; then say "${GRN}✔${R}"; else say "${RED}✘${R}"; fi
+        if apply_one "$i"; then say "${GRN}✔${R}"; ((ok++)); else say "${RED}✘${R}"; ((bad++)); fi
         load_pkgs
     done
     printf '  %-74s ' "Activating changes (initramfs, GRUB, sshd, auditd)…"
     finalize_run && say "${GRN}✔${R}"
+    commit_journals
     combined_plan >"$RUN_DIR/report.txt"
     cli_scan
+    history_add apply "$ok" "$bad" "$before" "$SCORE" "$NSEL control(s)"
     say ""
     if ((PLAN_PROBLEMS)); then
         say "  ${RED}${BLD}$PLAN_PROBLEMS control(s) had problems:${R}"
@@ -3357,11 +4317,131 @@ cli_apply() {
     fi
     say "  ${BLD}Score${R} $before% → ${BLD}$SCORE%${R}   ${GRN}✔ $CNT_PASS${R} ${RED}✘ $CNT_FAIL${R}"
     say "  Run ID   ${CYN}$RUN_ID${R}   report: $RUN_DIR/report.txt"
-    say "  Undo     sudo ./$SCRIPT_NAME --restore $RUN_ID"
+    say "  Undo     whole run: sudo ./$SCRIPT_NAME --restore $RUN_ID   ·   one setting: --undo ID   ·   see --list-changes"
     ((REBOOT_NEEDED)) && say "  ${YEL}↻ Reboot to finish (kernel modules / boot parameters).${R}"
     return 0
 }
 
+removal_list() { # → REMOVALS: installed packages the current selection would remove
+    local i p out=()
+    REMOVALS=""
+    for ((i = 0; i < NCTL; i++)); do
+        ((C_SEL[i])) && [[ ${C_KIND[i]} == pkg_absent ]] || continue
+        for p in ${C_ARGS[i]%%|*}; do pkg_installed "$p" && out+=("$p"); done
+    done
+    REMOVALS=${out[*]}
+}
+cli_undo() {
+    cli_scan
+    local ids=() id list=() i ok=0 bad=0 before=$SCORE
+    IFS=',' read -ra ids <<<"$UNDO_ARG"
+    if [[ $UNDO_ARG == all ]]; then changed_ids; ids=("${CHANGED[@]}"); fi
+    for id in "${ids[@]}"; do
+        ctl_index "$id" || die "unknown control '$id' (see --list-changes)" 2
+        if [[ -d $CHG_DIR/$id ]]; then list+=("$CI"); else say "  Nothing is recorded for $id — it was not changed by this script, or was already undone."; fi
+    done
+    ((${#list[@]})) || return 0
+    mapfile -t list < <(printf '%s\n' "${list[@]}" | sort -rn) # last applied first
+    if ((DRY_RUN)); then text_header "undo preview — nothing will be changed"; else text_header "undo"; fi
+    if ((!ASSUME_YES && !DRY_RUN)); then
+        for i in "${list[@]}"; do say "    ${C_ID[i]}  ${C_TITLE[i]}"; done
+        read -rp "  Undo these ${#list[@]} setting(s)? [y/N] " ans
+        [[ $ans == [yY]* ]] || { say "  Cancelled."; return 1; }
+    fi
+    new_run
+    for i in "${list[@]}"; do
+        fit "${C_TITLE[i]}" 55
+        printf '  %-10s %s ' "${C_ID[i]}" "$FIT"
+        if undo_one "$i"; then say "${GRN}✔${R}"; ((ok++)); else say "${RED}✘${R}"; ((bad++)); fi
+    done
+    finalize_run
+    combined_plan >"$RUN_DIR/report.txt"
+    if ((DRY_RUN)); then
+        say ""
+        colorize_plan <"$RUN_DIR/report.txt"
+        rm -rf "$RUN_DIR"
+        return 0
+    fi
+    cli_scan
+    history_add undo "$ok" "$bad" "$before" "$SCORE" "undo ${UNDO_ARG}"
+    say ""
+    ((PLAN_PROBLEMS)) && sed -n '2,/^$/p' "$RUN_DIR/report.txt" | sed 's/^/  /' | colorize_plan
+    grep -h '⚠' "$RUN_DIR"/plan/*.txt 2>/dev/null | sed 's/^/  /' | colorize_plan # things left as they are
+    say "  ${BLD}Score${R} $before% → ${BLD}$SCORE%${R}   report: $RUN_DIR/report.txt"
+    ((REBOOT_NEEDED)) && say "  ${YEL}↻ Reboot to finish.${R}"
+    return $((bad > 0))
+}
+cli_pkg() { # reinstall|remove — packages named in PKG_ARG
+    local op=$1 names=() p k found ok=0 bad=0 want=removed
+    [[ $op == remove ]] && want=installed
+    IFS=',' read -ra names <<<"$PKG_ARG"
+    ((${#names[@]})) || die "name at least one package (see --list-changes)" 2
+    load_pkgs
+    load_sshd 2>/dev/null
+    pkg_list
+    for p in "${names[@]}"; do
+        found=0
+        for k in "${!PK_NAME[@]}"; do
+            [[ ${PK_NAME[k]} == "$p" && ${PK_ACT[k]} == "$want" ]] || continue
+            found=1
+            ((PK_OK[k])) || die "$p: ${PK_WHY[k]}"
+        done
+        if ((!found)); then
+            if [[ $op == remove ]]; then die "$p was not installed by this script (see --list-changes)" 2
+            else die "$p was not removed by this script, or is installed again (see --list-changes)" 2; fi
+        fi
+    done
+    if ((!ASSUME_YES && !DRY_RUN)); then
+        if [[ $op == remove ]]; then
+            say "  These packages are removed completely, and the settings that depend on them are undone first:"
+            for p in "${names[@]}"; do
+                pkg_users "$p"
+                say "    $p${PU:+   (settings: ${PU[*]})}"
+            done
+        else say "  Reinstalling: ${names[*]}"; fi
+        read -rp "  Continue? [y/N] " ans
+        [[ $ans == [yY]* ]] || { say "  Cancelled."; return 1; }
+    fi
+    new_run
+    for p in "${names[@]}"; do
+        printf '  %-9s %-40s ' "$op" "$p"
+        if [[ $op == remove ]]; then pkg_uninstall "$p"; else pkg_reinstall "$p"; fi
+        if (($? == 0)); then say "${GRN}✔${R}"; ((ok++)); else say "${RED}✘${R}"; ((bad++)); fi
+    done
+    finalize_run
+    combined_plan >"$RUN_DIR/report.txt"
+    if ((DRY_RUN)); then
+        say ""
+        colorize_plan <"$RUN_DIR/report.txt"
+        rm -rf "$RUN_DIR"
+        return 0
+    fi
+    history_add package "$ok" "$bad" 0 0 "$op ${names[*]}"
+    ((bad)) && sed -n '2,/^$/p' "$RUN_DIR/report.txt" | sed 's/^/  /' | colorize_plan
+    say "  report: $RUN_DIR/report.txt"
+    return $((bad > 0))
+}
+cli_restore_run() {
+    restore_run "$RESTORE_ID"
+    RUN_ID=$(date +%Y%m%d-%H%M%S)
+    drop_records_of "${RESTORE_ID#run-}"
+    history_add restore 0 0 0 0 "restored run ${RESTORE_ID#run-}"
+}
+cli_restore_snapshot() {
+    local f=$RESTORE_ID
+    [[ -n $f ]] || die "--restore-snapshot needs a file name (see --list-runs)" 2
+    [[ $f == */* ]] || f=$SNAP_DIR/$f
+    [[ -r $f ]] || die "snapshot not found: $f"
+    if ((!ASSUME_YES)); then
+        if ((RESTORE_ALL)); then say "  ${YEL}The whole of /etc goes back to this snapshot — including users, passwords and anything else changed since.${R}"; fi
+        read -rp "  Restore from ${f##*/}? [y/N] " ans
+        [[ $ans == [yY]* ]] || { say "  Cancelled."; return 1; }
+    fi
+    new_run
+    take_snapshot && say "  The current /etc was saved first: $SNAPSHOT"
+    restore_snapshot "$f" "$RESTORE_ALL" || return 1
+    history_add restore 0 0 0 0 "snapshot ${f##*/}$( ((RESTORE_ALL)) && echo ' (all of /etc)')"
+}
 cli_list() {
     local i
     for ((i = 0; i < NCTL; i++)); do
@@ -3889,9 +4969,10 @@ dialog() {
 }
 # input_dialog TITLE PROMPT DEFAULT → INPUT (returns 1 on Esc)
 input_dialog() {
-    local title=$1 prompt=$2 val=$3
-    modal_frame 72 8 "$title" "$P_ACC"
+    local title=$1 prompt=$2 val=$3 hint=${4:-}
+    modal_frame 76 8 "$title" "$P_ACC"
     mline $((MY + 1)) "$prompt"
+    [[ -n $hint ]] && mline $((MY + 3)) "$hint" d
     mline $((MY + 4)) "Enter to accept · Esc to cancel" d
     while true; do
         fit "$val" $((MW - 2))
@@ -3910,39 +4991,62 @@ input_dialog() {
 }
 # list_dialog TITLE item... → LIST (index, -1 on Esc).
 # Optional per item: LIST_DESC (description, wrapped) and LIST_NOTE (one highlighted line).
-LIST_DESC=() LIST_NOTE=()
+LIST_DESC=() LIST_NOTE=() LIST_OFF=()
 list_dialog() {
-    local title=$1 items k w=30 nd=${#LIST_DESC[@]} extra=0 dl=5 l
+    local title=$1 items k w=30 nd=${#LIST_DESC[@]} extra=0 dl=5 n vis top=0 r cc
     shift
     items=("$@")
+    n=${#items[@]}
     for k in "${items[@]}"; do ((${#k} + 8 > w)) && w=$((${#k} + 8)); done
     # With LIST_DESC set (one text per item) the box grows a panel describing the highlighted item.
     if ((nd)); then
         ((w < 76)) && w=76
         extra=$((dl + 3))
     fi
-    modal_frame "$w" $((${#items[@]} + 4 + extra)) "$title" "$P_ACC"
+    vis=$((LINES - 6 - extra)) # long lists scroll inside the box
+    ((vis > n)) && vis=$n
+    ((vis < 3)) && vis=3
+    modal_frame "$w" $((vis + 4 + extra)) "$title" "$P_ACC"
     LIST=${LIST_DEFAULT:-0}
+    ((LIST >= n)) && LIST=$((n - 1))
     while true; do
-        for k in "${!items[@]}"; do
+        ((LIST < top)) && top=$LIST
+        ((LIST >= top + vis)) && top=$((LIST - vis + 1))
+        for ((r = 0; r < vis; r++)); do
+            k=$((top + r))
+            if ((k >= n)); then mput $((MY + 1 + r)) "$MX" "${E}0;48;5;${P_MODAL}m${SPACES:0:MW}"; continue; fi
             fit "  ${items[k]}" "$MW"
-            if ((k == LIST)); then mput $((MY + 1 + k)) "$MX" "${E}0;1;38;5;231;48;5;${P_ACC}m▶${FIT:1}"
-            else mput $((MY + 1 + k)) "$MX" "${E}0;38;5;${P_TXT};48;5;${P_MODAL}m$FIT"; fi
+            if ((k == LIST)); then
+                if [[ -n ${LIST_OFF[k]:-} ]]; then cc="${E}0;38;5;245;48;5;238m"; else cc="${E}0;1;38;5;231;48;5;${P_ACC}m"; fi
+                mput $((MY + 1 + r)) "$MX" "$cc▶${FIT:1}"
+            elif [[ -n ${LIST_OFF[k]:-} ]]; then mput $((MY + 1 + r)) "$MX" "${E}0;38;5;241;48;5;${P_MODAL}m$FIT"
+            else mput $((MY + 1 + r)) "$MX" "${E}0;38;5;${P_TXT};48;5;${P_MODAL}m$FIT"; fi
         done
+        if ((n > vis)); then # more above / below
+            ((top > 0)) && mput $((MY + 1)) $((MX + MW - 1)) "${E}0;1;38;5;${P_ACC};48;5;${P_MODAL}m▲"
+            ((top + vis < n)) && mput $((MY + vis)) $((MX + MW - 1)) "${E}0;1;38;5;${P_ACC};48;5;${P_MODAL}m▼"
+        fi
         if ((nd)); then
-            local y=$((MY + ${#items[@]} + 2))
+            local y=$((MY + vis + 2))
             mput "$y" "$MX" "${E}0;38;5;240;48;5;${P_MODAL}m${HLINE:0:MW}"
             wrap "${LIST_DESC[LIST]:-}" "$MW"
             for ((k = 0; k < dl - 1; k++)); do mline $((y + 1 + k)) "${WRAP[k]:-}"; done
-            mline $((y + dl)) "${LIST_NOTE[LIST]:-}" a
-            mline $((y + dl + 1)) "↑↓ compare · Enter select · Esc cancel" d
+            if [[ -n ${LIST_OFF[LIST]:-} ]]; then mline $((y + dl)) "${LIST_NOTE[LIST]:-}" w; else mline $((y + dl)) "${LIST_NOTE[LIST]:-}" a; fi
+            mline $((y + dl + 1)) "↑↓ move · Enter select · Esc back" d
         fi
         read_key
         case $KEY in
             UP) ((LIST > 0)) && ((LIST--)) ;;
-            DOWN) ((LIST < ${#items[@]} - 1)) && ((LIST++)) ;;
-            ENTER | SPACE) LIST_DEFAULT=0 LIST_DESC=() LIST_NOTE=(); return 0 ;;
-            ESC | q) LIST=-1 LIST_DEFAULT=0 LIST_DESC=() LIST_NOTE=(); return 1 ;;
+            DOWN) ((LIST < n - 1)) && ((LIST++)) ;;
+            PGUP) LIST=$((LIST - vis)); ((LIST < 0)) && LIST=0 ;;
+            PGDN) LIST=$((LIST + vis)); ((LIST > n - 1)) && LIST=$((n - 1)) ;;
+            HOME) LIST=0 ;;
+            END) LIST=$((n - 1)) ;;
+            ENTER | SPACE)
+                [[ -n ${LIST_OFF[LIST]:-} ]] && continue # greyed out: the note says why
+                LIST_DEFAULT=0 LIST_DESC=() LIST_NOTE=() LIST_OFF=()
+                return 0 ;;
+            ESC | q) LIST=-1 LIST_DEFAULT=0 LIST_DESC=() LIST_NOTE=() LIST_OFF=(); return 1 ;;
         esac
     done
 }
@@ -4201,7 +5305,7 @@ RUN_ST=() RUN_TM=() RUN_T0=0 RUN_CUR=0 RUN_TITLE="" RUN_PHASE=""
 draw_run() {
     ((COLS < 100 || LINES < 28)) && { draw_too_small; return; }
     ((HDR_COLS == COLS)) || build_header
-    local o="${E}?25l${E}1;1H$HDR" n=${#SEL_ORDER[@]} done_n=0 k i lw=$((COLS * 55 / 100)) rw h el pct
+    local o="${E}?25l${E}1;1H$HDR" n=${#RUN_IDS[@]} done_n=0 k lw=$((COLS * 55 / 100)) rw h el pct
     rw=$((COLS - lw - 3)) h=$((LINES - 7))
     for ((k = 0; k < n; k++)); do [[ ${RUN_ST[k]} == @(ok|err|plan) ]] && ((done_n++)); done
     pct=$((n ? done_n * 100 / n : 100))
@@ -4221,7 +5325,6 @@ draw_run() {
     for ((k = 0; k < h; k++)); do
         local t=$((first + k)) tlx="${N0}${SPACES:0:lw}"
         if ((t < n)); then
-            i=${SEL_ORDER[t]}
             case ${RUN_ST[t]} in
                 ok) g="✔" gc=84 ;; err) g="✘" gc=203 ;; plan) g="◇" gc=141 ;;
                 run) g=${SPIN[(${EPOCHREALTIME/[.,]/} / 80000) % 10]} gc=87 ;; *) g="○" gc=240 ;;
@@ -4229,9 +5332,9 @@ draw_run() {
             tm=${RUN_TM[t]:-}
             [[ ${RUN_ST[t]} == run ]] && tm="$(((${EPOCHREALTIME/[.,]/} - RUN_TS) / 100000))"
             [[ -n $tm ]] && tm="$((tm / 10)).$((tm % 10))s"
-            fit "${C_ID[i]}" 10
+            fit "${RUN_IDS[t]}" 10
             local idt=$FIT
-            fit "${C_TITLE[i]}" $((lw - 21))
+            fit "${RUN_TITLES[t]}" $((lw - 21))
             local rb=$P_BG
             [[ ${RUN_ST[t]} == run ]] && rb=$P_SEL
             local tmf
@@ -4260,39 +5363,75 @@ run_wait() { # pid
     done
     wait "$pid"
 }
-run_ui() { # mode (apply|dry) — runs SEL_ORDER
-    local mode=$1 n=${#SEL_ORDER[@]} k i rc before=$SCORE
+RUN_IDS=() RUN_TITLES=() RUN_PKGS=() RUN_NOSNAP=0
+run_task() { # mode index — one task of a run (called in a subshell)
+    case $1 in
+        apply | dry) apply_one "${SEL_ORDER[$2]}" ;;
+        undo) undo_one "${SEL_ORDER[$2]}" ;;
+        pkgadd) PLAN_SEQ=$2; pkg_reinstall "${RUN_PKGS[$2]}" ;;
+        pkgrm) PLAN_SEQ=$2; pkg_uninstall "${RUN_PKGS[$2]}" ;;
+    esac
+}
+# run_ui MODE [preview] — MODE: apply | dry (controls in SEL_ORDER) · undo (SEL_ORDER) · pkgadd | pkgrm (RUN_PKGS)
+run_ui() {
+    local mode=$1 preview=${2:-0} n k i rc before=$SCORE what verb
     DRY_RUN=0
-    [[ $mode == dry ]] && DRY_RUN=1
+    [[ $mode == dry || $preview == 1 ]] && DRY_RUN=1
+    RUN_IDS=() RUN_TITLES=()
+    case $mode in
+        pkgadd | pkgrm) for k in "${!RUN_PKGS[@]}"; do RUN_IDS[k]="package" RUN_TITLES[k]=${RUN_PKGS[k]}; done ;;
+        *) for k in "${!SEL_ORDER[@]}"; do i=${SEL_ORDER[k]}; RUN_IDS[k]=${C_ID[i]} RUN_TITLES[k]=${C_TITLE[i]}; done ;;
+    esac
+    n=${#RUN_IDS[@]}
     new_run
-    RUN_ST=() RUN_TM=() RUN_PHASE=run REBOOT_NEEDED=0
+    RUN_ST=() RUN_TM=() RUN_PHASE=run REBOOT_NEEDED=0 RUN_CUR=0 SNAPSHOT=""
     for ((k = 0; k < n; k++)); do RUN_ST[k]=wait; done
-    if ((DRY_RUN)); then RUN_TITLE="◇ DRY RUN · planning $n control(s) — nothing will be changed"; else RUN_TITLE="✦ APPLYING $n CONTROL(S)"; fi
+    case $mode in
+        dry) RUN_TITLE="◇ DRY RUN · planning $n control(s) — nothing will be changed" what="Dry run" verb="planned" ;;
+        apply) RUN_TITLE="✦ APPLYING $n CONTROL(S)" what="Apply" verb="applied" ;;
+        undo) RUN_TITLE="↺ UNDOING $n SETTING(S)" what="Undo" verb="undone" ;;
+        pkgadd) RUN_TITLE="↻ REINSTALLING $n PACKAGE(S)" what="Reinstall" verb="reinstalled" ;;
+        pkgrm) RUN_TITLE="✕ REMOVING $n PACKAGE(S)" what="Remove" verb="removed" ;;
+    esac
+    if ((DRY_RUN)) && [[ $mode != dry ]]; then RUN_TITLE="◇ PREVIEW · ${RUN_TITLE#* } — nothing will be changed" what+=" preview" verb="planned"; fi
     RUN_T0=${EPOCHREALTIME/[.,]/}
     printf '%s\e[2J' "$N0"
+    if [[ $mode == apply && $DRY_RUN == 0 && $RUN_NOSNAP == 0 ]]; then # all of /etc, before anything changes
+        RUN_PHASE_TXT="Saving a snapshot of /etc to $SNAP_DIR …"
+        (take_snapshot; echo "$SNAPSHOT" >"$RUN_DIR/snapshot") </dev/null >>"$RUN_LOG" 2>&1 &
+        run_wait $!
+        SNAPSHOT=$(cat "$RUN_DIR/snapshot" 2>/dev/null)
+    fi
     for ((k = 0; k < n; k++)); do
-        i=${SEL_ORDER[k]}
         RUN_CUR=$k RUN_ST[k]=run RUN_TS=${EPOCHREALTIME/[.,]/}
-        RUN_PHASE_TXT="${SPIN[0]} ${C_ID[i]}  ${C_TITLE[i]}"
-        (apply_one "$i") </dev/null >>"$RUN_LOG" 2>&1 &
+        RUN_PHASE_TXT="${SPIN[0]} ${RUN_IDS[k]}  ${RUN_TITLES[k]}"
+        (run_task "$mode" "$k") </dev/null >>"$RUN_LOG" 2>&1 &
         run_wait $!
         rc=$?
         RUN_TM[k]=$(((${EPOCHREALTIME/[.,]/} - RUN_TS) / 100000))
         if ((rc)); then RUN_ST[k]=err; elif ((DRY_RUN)); then RUN_ST[k]=plan; else RUN_ST[k]=ok; fi
-        ((DRY_RUN)) || load_pkgs
+        if ((!DRY_RUN)); then
+            load_pkgs
+            if [[ $mode == undo && $rc == 0 ]]; then # the value you had set for it goes with the setting
+                for i in "${!OVR[@]}"; do [[ $i == "${RUN_IDS[k]}:"* ]] && unset "OVR[$i]"; done
+            fi
+            if [[ $mode == pkgrm && $rc == 0 ]]; then
+                for i in "${!OVR[@]}"; do [[ -d $CHG_DIR/${i%%:*} ]] || { pkg_dep_match "${RUN_PKGS[k]}" "${i%%:*}" && unset "OVR[$i]"; }; done
+            fi
+        fi
     done
     RUN_PHASE_TXT="Activating changes: initramfs · GRUB · sshd (validated) · auditd · journald"
     (finalize_run; echo "$REBOOT_NEEDED" >"$RUN_DIR/reboot") </dev/null >>"$RUN_LOG" 2>&1 &
     run_wait $!
     REBOOT_NEEDED=$(cat "$RUN_DIR/reboot" 2>/dev/null || echo 0)
+    [[ $mode == apply && $DRY_RUN == 0 ]] && commit_journals
     combined_plan >"$RUN_DIR/report.txt"
     local ok=0 err=0 failed="" first_err=-1
     for ((k = 0; k < n; k++)); do
         if [[ ${RUN_ST[k]} == err ]]; then
             ((err++))
             ((first_err < 0)) && first_err=$k
-            i=${SEL_ORDER[k]}
-            ((err <= 6)) && failed+=$'\n'"!  ✘ ${C_ID[i]}  ${C_TITLE[i]}"
+            ((err <= 6)) && failed+=$'\n'"!  ✘ ${RUN_IDS[k]}  ${RUN_TITLES[k]}"
         else
             ((ok++))
         fi
@@ -4308,32 +5447,55 @@ run_ui() { # mode (apply|dry) — runs SEL_ORDER
         for ((i = 0; i < NCTL; i++)); do audit_one "$i" </dev/null; ((i % 10)) || draw_run; done
         ANIM_CB=""
         compute_score
+        case $mode in
+            apply) history_add apply "$ok" "$err" "$before" "$SCORE" "$n control(s)" ;;
+            undo) history_add undo "$ok" "$err" "$before" "$SCORE" "undo $(IFS=,; echo "${RUN_IDS[*]}")" ;;
+            pkgadd) history_add package "$ok" "$err" 0 0 "reinstall ${RUN_PKGS[*]}" ;;
+            pkgrm) history_add package "$ok" "$err" 0 0 "remove ${RUN_PKGS[*]}" ;;
+        esac
     fi
     RUN_PHASE=done
-    local summary
+    local summary mark='+'
+    ((err)) && mark='!'
     if ((DRY_RUN)); then
-        summary="#Dry run complete"$'\n'"$( ((err)) && echo '!' || echo '+')$ok control(s) planned · $err with problems"
+        summary="#$what complete"$'\n'"$mark$ok $verb · $err with problems"
         if ((err)); then
             summary+=$'\n'$'\n'"Could not be planned:$failed"$'\n'$'\n'"~The plan lists these first, with the reason. Press n in the plan to jump between them."
         else
             summary+=$'\n'"~Open the plan to see every file diff and command."
         fi
     else
-        summary="#Hardening complete"$'\n'"$( ((err)) && echo '!' || echo '+')$ok applied · $err failed   ·   score $before% → $SCORE%"
+        case $mode in
+            apply) summary="#Hardening complete"$'\n'"$mark$ok applied · $err failed   ·   score $before% → $SCORE%" ;;
+            undo) summary="#Undo complete"$'\n'"$mark$ok undone · $err failed   ·   score $before% → $SCORE%" ;;
+            *) summary="#$what complete"$'\n'"$mark$ok $verb · $err failed" ;;
+        esac
         ((err)) && summary+=$'\n'$'\n'"Failed:$failed"$'\n'"~The report lists these first, with the reason (n jumps between them)."$'\n'
-        summary+=$'\n'"~Run ID $RUN_ID  ·  undo with: sudo ./$SCRIPT_NAME --restore $RUN_ID"
+        if [[ $mode == apply ]]; then
+            [[ -n $SNAPSHOT ]] && summary+=$'\n'"~Snapshot of /etc: ${SNAPSHOT##*/}"
+            summary+=$'\n'"~Run $RUN_ID · Restore puts things back"$'\n'"~Change adjusts or undoes single settings"
+        fi
         ((REBOOT_NEEDED)) && summary+=$'\n'"!↻ Reboot to finish (kernel modules / boot parameters)."
         [[ -n ${SSH_CONNECTION:-} ]] && summary+=$'\n'"!Test a NEW SSH login before closing this session."
     fi
     RUN_PHASE_TXT="Done."
     draw_run
+    local vb="View report" vt="$what report"
+    ((DRY_RUN)) && vb="View plan" vt="$what plan"
     while true; do
-        dialog "$([[ $mode == dry ]] && echo "Dry run" || echo "Apply") finished" "$([[ $err -gt 0 ]] && echo 203 || echo 84)" "$summary" "$([[ $mode == dry ]] && echo "View plan|Back" || echo "View report|Back")" 0
-        if ((DLG == 0)); then viewer "$([[ $mode == dry ]] && echo "Dry-run plan" || echo "Apply report") · $RUN_ID" "$RUN_DIR/report.txt"; draw_run; else break; fi
+        dialog "$what finished" "$([[ $err -gt 0 ]] && echo 203 || echo 84)" "$summary" "$vb|Back" 0
+        if ((DLG == 0)); then viewer "$vt · $RUN_ID" "$RUN_DIR/report.txt"; draw_run; else break; fi
     done
-    ((DRY_RUN)) && rm -rf "$RUN_DIR"
-    DRY_RUN=0
-    if [[ $mode == apply ]]; then default_select; animate_score "$before" "$SCORE"; fi
+    if ((DRY_RUN)); then
+        rm -rf "$RUN_DIR"
+        DRY_RUN=0
+        return 0
+    fi
+    set_buttons
+    default_select
+    if [[ $mode == undo ]]; then for k in "${!SEL_ORDER[@]}"; do C_SEL[${SEL_ORDER[k]}]=0; done; fi # you just undid these on purpose
+    rebuild_rows
+    animate_score "$before" "$SCORE"
 }
 run_tick() { draw_run; sleep 0.05; }
 
@@ -4374,6 +5536,7 @@ log_label() { # → LOGL
     else LOGL="manual: $LPS" LOGS="manual · $LPS_SHORT"; fi
 }
 action_apply() {
+    local w
     count_selected
     ((NSEL)) || { flash "Nothing selected — use Space to select controls"; return; }
     if ((!OS_SUPPORTED && !FORCE)); then dialog "Unsupported OS" 203 "!$OS_NAME is not a supported target."$'\n'"Audit and dry run work; restart with --force to apply anyway." "OK"; return; fi
@@ -4420,7 +5583,28 @@ action_apply() {
         fi
         draw_main
     fi
-    local body="#Apply $NSEL control(s) to $HOSTNAME?"$'\n'"~Every changed file is backed up first; undo with --restore." w
+    removal_list
+    if [[ -n $REMOVALS ]]; then
+        local rb="#These packages will be removed" rdef=2
+        wrap "$REMOVALS" 72
+        for w in "${WRAP[@]:0:6}"; do rb+=$'\n'"  $w"; done
+        rb+=$'\n'$'\n'"Keep settings:      configuration and data stay on disk, so a"$'\n'"                    reinstall brings the service back as it was."
+        rb+=$'\n'"Remove permanently: configuration and data are deleted too."
+        rb+=$'\n'$'\n'"~Either way they can be reinstalled later from Restore → Packages."
+        [[ $PKG_REMOVAL == purge ]] && rdef=1
+        dialog "Package removal" 215 "$rb" "Cancel|Remove permanently|Keep settings" "$rdef"
+        case $DLG in
+            2) PKG_REMOVAL=keep ;;
+            1) PKG_REMOVAL=purge ;;
+            *) draw_main; return ;;
+        esac
+        draw_main
+    fi
+    local body="#Apply $NSEL control(s) to $HOSTNAME?"$'\n'"~All of /etc is saved to $SNAP_DIR before anything changes."$'\n'"~Afterwards: Restore puts things back, Change adjusts or undoes single settings." w
+    if [[ -n $REMOVALS ]]; then
+        if [[ $PKG_REMOVAL == purge ]]; then body+=$'\n'$'\n'"!Packages are removed permanently (configuration and data deleted)."
+        else body+=$'\n'$'\n'"Packages are removed, their configuration and data are kept."; fi
+    fi
     space_preflight
     if ((${#SPACE_WARN[@]})); then
         body+=$'\n'$'\n'"Disk space:"
@@ -4717,6 +5901,7 @@ help_file() {
   Tab / Shift-Tab          move between the control tree and the button bar
   p  change CIS profile    s  settings                 a  audit again
   d  dry run selection     h  help                     q / Esc  quit
+  r  restore               c  change values / undo     (buttons appear after the first Apply)
   /  find a control        l  show / hide controls outside your profile
   A  select all failing    N  select none
   Apply (orange, next to Dry run) has no shortcut key on purpose: Tab, move right to it, Enter.
@@ -4726,9 +5911,24 @@ help_file() {
   ✔ pass   ✘ fail   ◆ review (manual check)   ○ not applicable   ↻ configured, active after reboot
   [■] selected  [ ] not selected  ·  review only      ⚠ has side effects — read the RISK line
 
+#Restore and Change (next to Apply once this script has changed the machine)
+  • Every Apply first saves all of /etc as a compressed snapshot in $SNAP_DIR
+    (named with the script version and the date; the newest $((SNAP_KEEP - 1)) are kept, plus the very first).
+  • Restore → Undo a whole run puts back every file that run changed.
+    Restore → Snapshot puts back the files this script changed, or the whole of /etc.
+    Restore → Packages reinstalls packages this script removed and removes packages it added
+    (auditd, AIDE, UFW …). Greyed-out entries cannot be changed; the note says why.
+  • Change lets you set your own value for SSH, password and timeout settings, and undo any
+    single setting (SSH, passwords, 2FA, firewall …) back to what it was before this script.
+    A value outside the CIS range is allowed: the check then shows as failing, marked
+    "your own value", and is not selected again by default.
+  • When an Apply removes packages you choose: keep their configuration and data (a reinstall
+    brings the service back as it was) or remove them permanently.
+  • The profile you used and your own values are saved in /etc/cis-hardening.conf.
+
 #Safety
   • Every file is backed up to $BACKUP_ROOT/run-<id> before it changes.
-    Undo a run:  sudo ./$SCRIPT_NAME --restore <id>      List runs: --list-runs
+    Undo a run:  sudo ./$SCRIPT_NAME --restore <id>      History: --list-runs   Changes: --list-changes
   • SSH changes are validated with 'sshd -t' and rolled back automatically if invalid.
   • The firewall always allows the SSH port sshd actually listens on before it is enabled.
   • Controls marked ⚠ are never pre-selected when the feature looks in use
@@ -4748,6 +5948,9 @@ help_file() {
 #Command line
   --audit   read-only report       --dry-run   plan only        --apply --yes   unattended
   --profile l1-server|l2-server|l1-workstation|l2-workstation    --controls 5.1,3.3,X.2
+  --list-runs   --list-changes   --undo IDS|all   --set ID:KEY=VALUE   --restore RUN_ID
+  --restore-snapshot FILE [--all-etc]   --package-removal keep|purge
+  --reinstall-package NAMES   --remove-package NAMES          (--help lists everything)
 EOF
     viewer "Help" "$f"
     rm -f "$f"
@@ -4818,8 +6021,13 @@ tui_main() {
     rebuild_rows
     animate_score 0 "$SCORE"
     SETTINGS_SIG0=$(settings_sig)
+    set_buttons
     flash "Scan complete · $CNT_FAIL failing controls pre-selected · h for help"
     disk_flash
+    if ((${#DISK_LOW[@]} == 0)) && last_apply; then # this script has been here before
+        stamp_h "$LA_ID"
+        flash "Last run $SH · $(profile_name "$LA_PROFILE") · $LA_OK control(s) applied · score $LA_BEFORE% → $LA_AFTER% · Restore and Change are next to Apply"
+    fi
     while true; do
         if ((RESIZED)); then RESIZED=0; tui_size; clamp_cursor; printf '%s\e[2J' "$N0"; fi
         draw_main
@@ -4832,7 +6040,10 @@ tui_main() {
                 RIGHT) ((BTN < ${#BUTTONS[@]} - 1)) && ((BTN++)); continue ;;
                 TAB | UP | ESC) FOCUS=tree; continue ;;
                 ENTER | SPACE)
-                    case $BTN in 0) KEY=p ;; 1) KEY=s ;; 2) KEY=a ;; 3) KEY=d ;; 4) KEY=APPLY ;; 5) KEY=h ;; 6) KEY=q ;; esac ;;
+                    case ${BUTTONS[BTN]} in
+                        Profile) KEY=p ;; Settings) KEY=s ;; Audit) KEY=a ;; "Dry run") KEY=d ;; Apply) KEY=APPLY ;;
+                        Restore) KEY=r ;; Change) KEY=c ;; Help) KEY=h ;; Quit) KEY=q ;;
+                    esac ;;
             esac
         fi
         case $KEY in
@@ -4860,6 +6071,8 @@ tui_main() {
             APPLY) action_apply ;; # only from the Apply button: there is no shortcut key on purpose
             p) action_profile ;;
             s) action_settings ;;
+            r) if ((HAS_PREV)); then action_restore; else flash "Nothing to restore yet — this script has not changed this machine"; fi ;;
+            c) action_change ;;
             /) action_search ;;
             l) SHOW_ALL=$((1 - SHOW_ALL)); rebuild_rows; ((SHOW_ALL)) && flash "Showing all levels (dimmed = outside profile)" || flash "Showing your profile only" ;;
             A) for ((i = 0; i < NCTL; i++)); do ! is_extra "$i" && [[ ${C_STATUS[i]} == fail ]] && in_profile "$i" && selectable "$i" && C_SEL[i]=1; done; flash "Selected every failing control in the profile" ;;
@@ -4872,6 +6085,421 @@ tui_main() {
     done
     tui_end
     printf '%s\n' "${BLD}Aureum CIS Hardening${R} · score $SCORE% (L$PROFILE_LVL $([[ $PROFILE_TYPE == S ]] && echo Server || echo Workstation)) · runs in $BACKUP_ROOT"
+}
+
+# ==========================================================================================
+#  Restore and Change screens (shown once this script has changed the machine before)
+# ==========================================================================================
+HAS_PREV=0
+set_buttons() { # Restore and Change appear next to Apply once there is something to restore or change
+    HAS_PREV=0
+    prev_run && HAS_PREV=1
+    if ((HAS_PREV)); then
+        BUTTONS=("Profile" "Settings" "Audit" "Dry run" "Apply" "Restore" "Change" "Help" "Quit")
+        BTN_ICON=("◈" "≡" "▶" "◇" "✦" "↺" "✎" "?" "✕")
+    else
+        BUTTONS=("Profile" "Settings" "Audit" "Dry run" "Apply" "Help" "Quit")
+        BTN_ICON=("◈" "≡" "▶" "◇" "✦" "?" "✕")
+    fi
+    ((BTN >= ${#BUTTONS[@]})) && BTN=$((${#BUTTONS[@]} - 1))
+    return 0
+}
+
+# tui_task TITLE function args… — runs it in the background behind a spinner, then shows what it printed
+tui_task() {
+    local title=$1 out pid rc k=0
+    shift
+    out=$(mktemp)
+    (
+        R="" BLD="" DIM="" ITL="" UND="" RED="" GRN="" YEL="" BLU="" MAG="" CYN="" GRY="" ORG="" PNK="" WHT=""
+        ASSUME_YES=1
+        "$@"
+    ) </dev/null >"$out" 2>&1 &
+    pid=$!
+    modal_frame 64 5 "$title" "$P_ACC"
+    while kill -0 "$pid" 2>/dev/null; do
+        mline $((MY + 1)) "${SPIN[k++ % 10]} Working — please wait…" a
+        read_key 0.1
+    done
+    wait "$pid"
+    rc=$?
+    viewer "$title" "$out"
+    rm -f "$out"
+    return $rc
+}
+task_restore_run() { # run-id
+    restore_run "$1"
+    RUN_ID=$(date +%Y%m%d-%H%M%S) SNAPSHOT=""
+    drop_records_of "$1"
+    history_add restore 0 0 0 0 "restored run $1"
+}
+task_restore_snap() { # file all(0|1)
+    local what="snapshot ${1##*/}"
+    (($2)) && what+=" (all of /etc)"
+    new_run
+    take_snapshot && say "The current /etc was saved first: ${SNAPSHOT##*/}" && say ""
+    restore_snapshot "$1" "$2" || return 1
+    history_add restore 0 0 0 0 "$what"
+}
+after_restore() { # the machine changed under us: reload the saved settings and check everything again
+    local a before=$SCORE
+    OVR=()
+    load_saved_settings
+    for a in "${!OVR[@]}"; do ovr_set "$a=${OVR[$a]}" || unset "OVR[$a]"; done
+    printf '%s\e[2J' "$N0"
+    tui_scan
+    default_select
+    rebuild_rows
+    set_buttons
+    animate_score "$before" "$SCORE"
+}
+ssh_note() { [[ -n ${SSH_CONNECTION:-} ]] && printf '\n\n!You are on SSH: keep this session open until a new login works.'; }
+
+# ---- Restore -------------------------------------------------------------------------------
+restorable_runs() { # → RR_ID[] RR_LABEL[] newest first: Apply runs whose backups are still on disk
+    local id kind prof ok err b a ver snap sum gone=" "
+    RR_ID=() RR_LABEL=()
+    [[ -r $F_HISTORY ]] || return 0
+    while IFS=$US read -r id kind prof ok err b a ver snap sum; do
+        if [[ $kind == restore && $sum == "restored run "* ]]; then gone+="${sum#restored run } "; fi
+        [[ $kind == apply && -s $BACKUP_ROOT/run-$id/manifest && $gone != *" $id "* ]] || continue
+        stamp_h "$id"
+        RR_ID+=("$id")
+        RR_LABEL+=("$SH · $ok control(s) applied · $(profile_name "$prof") · score $b% → $a%")
+    done < <(tac "$F_HISTORY")
+}
+restore_runs() {
+    local items=() k
+    restorable_runs
+    if ((${#RR_ID[@]} == 0)); then
+        dialog "Undo a whole run" "$P_ACC" "There is no Apply run left to undo."$'\n'"~Runs that were already restored are not listed." "OK"
+        return
+    fi
+    LIST_DESC=() LIST_NOTE=()
+    for k in "${!RR_ID[@]}"; do
+        items+=("${RR_LABEL[k]}")
+        LIST_DESC+=("Every file this run changed goes back to what it was just before the run. If a later run changed the same file, that later change is lost as well. Packages stay as they are.")
+        LIST_NOTE+=("Run ${RR_ID[k]} · backups in $BACKUP_ROOT/run-${RR_ID[k]}")
+    done
+    draw_main
+    list_dialog "Undo a whole run" "${items[@]}" || return
+    k=$LIST
+    dialog "Undo a whole run" 215 "#Put back everything this run changed?"$'\n'"${RR_LABEL[k]}"$'\n'$'\n'"~Packages are not changed here — see Restore → Packages.$(ssh_note)" "Cancel|Restore" 0
+    ((DLG == 1)) || return
+    tui_task "Restoring run ${RR_ID[k]}" task_restore_run "${RR_ID[k]}"
+    after_restore
+    flash "Run ${RR_ID[k]} was restored · everything was checked again"
+}
+restore_snaps() {
+    local items=() files=() k f ver id sz label all
+    list_snapshots
+    if ((${#SNAPS[@]} == 0)); then
+        dialog "Snapshots" "$P_ACC" "There is no snapshot of /etc yet."$'\n'"~One is saved in $SNAP_DIR every time you apply." "OK"
+        return
+    fi
+    LIST_DESC=() LIST_NOTE=()
+    for ((k = ${#SNAPS[@]} - 1; k >= 0; k--)); do
+        f=${SNAPS[k]}
+        [[ $f =~ v([0-9.]+)-([0-9]{8}-[0-9]{6})\.tar\.gz$ ]] || continue
+        ver=${BASH_REMATCH[1]} id=${BASH_REMATCH[2]}
+        stamp_h "$id"
+        sz=$(du -h "$f" 2>/dev/null | cut -f1)
+        label="$SH · script v$ver · $sz"
+        ((k == 0)) && label+="  ◂ oldest kept"
+        items+=("$label")
+        files+=("$f")
+        LIST_DESC+=("All of /etc as it was just before the run of $SH, with the list of installed packages. The newest $((SNAP_KEEP - 1)) snapshots are kept, plus the very first one.")
+        LIST_NOTE+=("${f##*/}")
+    done
+    draw_main
+    list_dialog "Put /etc back from a snapshot" "${items[@]}" || return
+    k=$LIST
+    f=${files[k]}
+    dialog "Restore from snapshot" 215 "#${items[k]%%  ◂*}"$'\n'$'\n'"Changed files: only the files this script has changed go back."$'\n'"All of /etc:   every file goes back — users, passwords, network"$'\n'"               and anything else changed since then."$'\n'$'\n'"~The /etc of right now is saved as a new snapshot first.$(ssh_note)" "Cancel|All of /etc|Changed files" 2
+    case $DLG in
+        2) all=0 ;;
+        1)
+            dialog "All of /etc" 203 "!This replaces every file in /etc with the snapshot copy."$'\n'"!Accounts, passwords and services added since then are lost."$'\n'$'\n'"Go ahead?" "Cancel|Replace all of /etc" 0
+            ((DLG == 1)) || return
+            all=1 ;;
+        *) return ;;
+    esac
+    tui_task "Restoring snapshot" task_restore_snap "$f" "$all"
+    after_restore
+    flash "Snapshot restored · everything was checked again"
+}
+restore_pkgs() {
+    local items k verb mode body deps p
+    while true; do
+        pkg_list
+        if ((${#PK_NAME[@]} == 0)); then
+            dialog "Packages" "$P_ACC" "This script has not added or removed any package"$'\n'"that is still in that state." "OK"
+            return
+        fi
+        items=() LIST_DESC=() LIST_NOTE=() LIST_OFF=()
+        for k in "${!PK_NAME[@]}"; do
+            p=${PK_NAME[k]}
+            fit "$p" 30
+            if [[ ${PK_ACT[k]} == removed ]]; then
+                items+=("↻ Reinstall  $FIT ${PK_VER[k]}")
+                if ((PK_OK[k])); then
+                    if [[ ${PK_MODE[k]} == purge ]]; then LIST_DESC[k]="$p was removed by ${PK_CTL[k]}, permanently: it comes back with default settings. The check ${PK_CTL[k]} will fail again while it is installed."
+                    else LIST_DESC[k]="$p was removed by ${PK_CTL[k]}. Its configuration and data were kept, so it comes back as it was. The check ${PK_CTL[k]} will fail again while it is installed."; fi
+                    LIST_NOTE[k]="Enter to reinstall"
+                else
+                    LIST_OFF[k]=1
+                    LIST_DESC[k]="$p was removed by ${PK_CTL[k]}."
+                    LIST_NOTE[k]="Cannot be reinstalled: ${PK_WHY[k]}"
+                fi
+            else
+                items+=("✕ Remove     $FIT ${PK_VER[k]}")
+                if ((PK_OK[k])); then
+                    pkg_users "$p"
+                    deps=${PU[*]}
+                    LIST_DESC[k]="$p was installed by ${PK_CTL[k]}. Removing it deletes its configuration too. Settings that depend on it are undone first: ${deps:-none on record}."
+                    LIST_NOTE[k]="Enter to remove"
+                else
+                    LIST_OFF[k]=1
+                    LIST_DESC[k]="$p was installed by ${PK_CTL[k]}."
+                    LIST_NOTE[k]="Kept: ${PK_WHY[k]}"
+                fi
+            fi
+        done
+        draw_main
+        list_dialog "Packages added or removed by this script" "${items[@]}" || return
+        k=$LIST
+        p=${PK_NAME[k]}
+        if [[ ${PK_ACT[k]} == removed ]]; then
+            verb="Reinstall" mode=pkgadd
+            body="#Reinstall $p?"$'\n'"~Installed again with apt. Nothing else is changed."
+        else
+            verb="Remove" mode=pkgrm
+            pkg_users "$p"
+            body="#Remove $p and its configuration?"
+            if ((${#PU[@]})); then body+=$'\n'"These settings are undone first:"$'\n'"  ${PU[*]:0:9}"; fi
+            body+=$'\n'"~Libraries that came with it stay until you run apt autoremove."
+        fi
+        while true; do
+            dialog "$verb package" 215 "$body" "Cancel|Preview|$verb" 1
+            case $DLG in
+                1) RUN_PKGS=("$p"); run_ui "$mode" 1; draw_main ;;
+                2) RUN_PKGS=("$p"); run_ui "$mode"; break ;;
+                *) break ;;
+            esac
+        done
+    done
+}
+action_restore() {
+    local items
+    while true; do
+        restorable_runs
+        list_snapshots
+        pkg_list
+        items=("Undo a whole run ............... ${#RR_ID[@]} run(s)"
+            "Put /etc back from a snapshot .. ${#SNAPS[@]} snapshot(s)"
+            "Packages ....................... ${#PK_NAME[@]} added or removed"
+            "Done")
+        LIST_DESC=("Puts back every file one Apply run changed, exactly as it was before that run. To undo a single setting instead, use Change."
+            "Every Apply first saves all of /etc, compressed, in $SNAP_DIR. Put back only the files this script changed, or the whole of /etc."
+            "Reinstall packages this script removed, or remove packages it installed (auditd, AIDE, UFW …). Greyed-out entries cannot be changed."
+            "Back to the main screen.")
+        LIST_NOTE=()
+        draw_main
+        list_dialog "Restore" "${items[@]}" || return
+        case $LIST in
+            0) restore_runs ;;
+            1) restore_snaps ;;
+            2) restore_pkgs ;;
+            *) return ;;
+        esac
+    done
+}
+
+# ---- Change ----------------------------------------------------------------------------------
+ep_count() { local n c=0; for n in "${!EP_ID[@]}"; do [[ ${EP_GROUP[n]} == "$1" ]] && ((c++)); done; echo "$c"; }
+change_value() { # param-index → 0 if the value you want changed
+    local n=$1 key="${EP_ID[$1]}:${EP_KEY[$1]}" t=${EP_TYPE[$1]} v cur own min max ch items=() vals=()
+    ep_current "$n"
+    cur=$EPV own=${OVR[$key]:-}
+    case $t in
+        choice:*)
+            IFS=, read -ra vals <<<"${t#choice:}"
+            LIST_DESC=() LIST_NOTE=()
+            LIST_DEFAULT=0
+            for ch in "${!vals[@]}"; do
+                v=${vals[ch]}
+                items+=("$v$([[ ${v,,} == "${cur,,}" ]] && echo '   (in force now)')$(ep_cis_ok "$n" "$v" && echo '   ✔ CIS')")
+                [[ ${v,,} == "${own:-$cur}" ]] && LIST_DEFAULT=$ch
+            done
+            draw_main
+            list_dialog "${EP_LABEL[n]}" "${items[@]}" || return 1
+            v=${vals[LIST]} ;;
+        *)
+            if [[ $t == int:* ]]; then
+                IFS=: read -r _ min max <<<"$t"
+                ch="A whole number from $min to $max${EP_UNIT[n]:+ (${EP_UNIT[n]})}:"
+            else ch="Three numbers such as 10:30:60:"; fi
+            draw_main
+            input_dialog "${EP_LABEL[n]}" "$ch" "${own:-$cur}" "CIS asks for ${EP_CIS[n]} · leave blank to go back to the CIS value" || return 1
+            v=${INPUT// /} ;;
+    esac
+    if [[ -z $v ]]; then
+        [[ -n $own ]] || return 1
+        unset "OVR[$key]"
+        SETTINGS_TOUCHED=1
+        return 0
+    fi
+    if ! ep_valid "$n" "$v"; then dialog "Not allowed" 203 "!$EPM" "OK"; return 1; fi
+    [[ ${v,,} == "${own,,}" ]] && return 1
+    if [[ -z $own && ${v,,} == "${cur,,}" ]]; then flash "$v is already the value in force"; return 1; fi
+    if ! ep_cis_ok "$n" "$v"; then
+        dialog "Outside the CIS range" 215 "!CIS asks for ${EP_CIS[n]}. You chose $v."$'\n'$'\n'"The check ${EP_ID[n]} will then show as failing, marked as"$'\n'"your own value, and is no longer selected by default." "Cancel|Use $v" 0
+        ((DLG == 1)) || return 1
+    fi
+    OVR[$key]=$v
+    SETTINGS_TOUCHED=1
+    return 0
+}
+change_commit() { # control ids whose wanted values changed
+    local id list=() i body
+    for id in "$@"; do ctl_index "$id" && list+=("$CI"); done
+    ((${#list[@]})) || return 0
+    body="#${#list[@]} setting(s) to write"
+    for i in "${list[@]:0:8}"; do body+=$'\n'"  ${C_ID[i]}  ${C_TITLE[i]}"; done
+    body+=$'\n'$'\n'"~Apply now writes just these (each file is backed up first)."$'\n'"~Later keeps them selected for your next Apply.$(ssh_note)"
+    while true; do
+        dialog "Your changes" "$P_ACC" "$body" "Later|Preview|Apply now" 2
+        case $DLG in
+            2)
+                if ((!OS_SUPPORTED && !FORCE)) || { in_container && ((!FORCE)); }; then
+                    dialog "Cannot apply here" 203 "!This system is not a supported target (or is a container)."$'\n'"Restart with --force to apply anyway." "OK"
+                    continue
+                fi
+                SEL_ORDER=("${list[@]}")
+                RUN_NOSNAP=1
+                run_ui apply
+                RUN_NOSNAP=0
+                return ;;
+            1) SEL_ORDER=("${list[@]}"); run_ui dry; draw_main ;;
+            *)
+                for i in "${list[@]}"; do audit_one "$i" </dev/null; [[ ${C_STATUS[i]} == fail ]] && C_SEL[i]=1; done
+                compute_score
+                flash "Your values are kept and selected for the next Apply"
+                return ;;
+        esac
+    done
+}
+change_group() { # group title
+    local g=$1 title=$2 idx=() n k items v note own lbl dots="............................................................"
+    local -A touched=()
+    for n in "${!EP_ID[@]}"; do [[ ${EP_GROUP[n]} == "$g" ]] && idx+=("$n"); done
+    k=0
+    while true; do
+        items=() LIST_DESC=() LIST_NOTE=()
+        for n in "${idx[@]}"; do
+            ep_current "$n"
+            own=${OVR[${EP_ID[n]}:${EP_KEY[n]}]:-}
+            v=${EPV:-not set}
+            lbl="${EP_LABEL[n]} $dots"
+            lbl="${lbl:0:50} $v"
+            [[ $v =~ ^[0-9]+$ && -n ${EP_UNIT[n]} ]] && lbl+=" ${EP_UNIT[n]}"
+            [[ -n $own && ${own,,} != "${v,,}" ]] && lbl+="  → $own (not applied yet)"
+            items+=("$lbl")
+            ctl_index "${EP_ID[n]}"
+            LIST_DESC+=("${EP_ID[n]} · ${C_TITLE[CI]}. ${C_DESC[CI]}")
+            note="CIS asks for ${EP_CIS[n]}"
+            [[ -n $EPN ]] && note+=" · now the $EPN"
+            [[ -n $own ]] && note+=" · your value: $own"
+            LIST_NOTE+=("$note")
+        done
+        items+=("Done")
+        LIST_DESC+=("Back. If you changed a value, you are asked whether to apply it now.")
+        LIST_NOTE+=("")
+        LIST_DEFAULT=$k
+        draw_main
+        list_dialog "Change · $title" "${items[@]}" || break
+        ((LIST >= ${#idx[@]})) && break
+        k=$LIST
+        change_value "${idx[k]}" && touched[${EP_ID[idx[k]]}]=1
+    done
+    ((${#touched[@]})) || return 0
+    draw_main
+    change_commit "${!touched[@]}"
+}
+change_undo() {
+    local items id sel i a body
+    while true; do
+        changed_ids
+        if ((${#CHANGED[@]} == 0)); then
+            dialog "Undo a setting" "$P_ACC" "Nothing to undo: no setting changed by this script is on record." "OK"
+            return
+        fi
+        items=("Undo all ${#CHANGED[@]} settings listed here")
+        LIST_DESC=("Every setting listed here goes back to what it was before this script first changed it. Packages stay as they are (see Restore → Packages).")
+        LIST_NOTE=("") LIST_OFF=()
+        ((${#CHANGED[@]} < 2)) && LIST_OFF[0]=1 && LIST_NOTE[0]="Only one setting is on record — choose it below"
+        for id in "${CHANGED[@]}"; do
+            ctl_index "$id"
+            change_info "$id"
+            stamp_h "$CH_WHEN"
+            fit "$id" 10
+            a=$FIT
+            fit "${C_TITLE[CI]}" 50
+            items+=("$a $FIT ${SH% *}")
+            LIST_DESC+=("${C_DESC[CI]}")
+            case $CH_UNDOABLE in
+                1) LIST_NOTE+=("Goes back to what it was before this script changed it ($CH_FILES file change(s), $CH_CMDS command(s))") ;;
+                2) LIST_NOTE+=("Partly: $CH_STUCK step(s) cannot be reversed automatically, the rest can") ;;
+                *) LIST_NOTE+=("Cannot be undone automatically"); LIST_OFF[${#items[@]} - 1]=1 ;;
+            esac
+        done
+        draw_main
+        list_dialog "Undo a setting" "${items[@]}" || return
+        sel=()
+        if ((LIST == 0)); then
+            for ((i = ${#CHANGED[@]} - 1; i >= 0; i--)); do ctl_index "${CHANGED[i]}" && sel+=("$CI"); done
+        else
+            ctl_index "${CHANGED[LIST - 1]}" && sel+=("$CI")
+        fi
+        body="#Undo ${#sel[@]} setting(s)?"
+        for i in "${sel[@]:0:8}"; do body+=$'\n'"  ${C_ID[i]}  ${C_TITLE[i]}"; done
+        ((${#sel[@]} > 8)) && body+=$'\n'"  … and $((${#sel[@]} - 8)) more"
+        body+=$'\n'$'\n'"~Each goes back to what it was before this script changed it.$(ssh_note)"
+        while true; do
+            dialog "Undo" 215 "$body" "Cancel|Preview|Undo" 1
+            case $DLG in
+                1) SEL_ORDER=("${sel[@]}"); run_ui undo 1; draw_main ;;
+                2) SEL_ORDER=("${sel[@]}"); run_ui undo; break ;;
+                *) break ;;
+            esac
+        done
+    done
+}
+action_change() {
+    local items
+    while true; do
+        changed_ids
+        items=("SSH login ............ $(ep_count ssh) values"
+            "Password rules ....... $(ep_count pw) values"
+            "Timeouts ............. $(ep_count time) values"
+            "Undo a setting ....... ${#CHANGED[@]} changed by this script"
+            "Done")
+        LIST_DESC=("Login grace time, password attempts, sessions, idle disconnect, root login, forwarding. Set your own value where the CIS one does not suit you."
+            "Password length and complexity, lockout after failed logins, password history, expiry and warning days."
+            "How long an idle shell stays open and how long sudo remembers your password."
+            "Put one setting (or all of them) back to what it was before this script changed it — SSH, passwords, 2FA, firewall, kernel settings and the rest. Packages are handled under Restore."
+            "Back to the main screen.")
+        LIST_NOTE=()
+        draw_main
+        list_dialog "Change" "${items[@]}" || return
+        case $LIST in
+            0) change_group ssh "SSH login" ;;
+            1) change_group pw "Password rules" ;;
+            2) change_group time "Timeouts" ;;
+            3) change_undo ;;
+            *) return ;;
+        esac
+    done
 }
 
 # =================================================================================
@@ -4906,14 +6534,26 @@ main() {
     detect_os
     register_controls
     NCTL=${#C_ID[@]}
+    register_params
+    local a
+    for a in "${!OVR[@]}"; do ovr_set "$a=${OVR[$a]}" || unset "OVR[$a]"; done # saved values: keep only valid ones
+    for a in "${SET_ARGS[@]}"; do
+        ovr_set "$a" || die "--set: '$a' is not a setting you can change, or the value is not allowed (see the README)" 2
+        SETTINGS_TOUCHED=1
+    done
     [[ $MODE == list ]] && { cli_list; exit 0; }
     ((EUID == 0)) || die "please run with sudo — root is needed to read sshd, shadow, PAM and audit settings"
     have dpkg-query || die "this tool supports Debian and Ubuntu only"
     ((OS_SUPPORTED)) || warn "$OS_NAME is not a supported target — audit and dry run only (use --force to apply)"
     umask 022
     case $MODE in
-        list-runs) list_runs ;;
-        restore) restore_run "$RESTORE_ID" ;;
+        list-runs) cli_history ;;
+        list-changes) cli_list_changes ;;
+        restore) cli_restore_run ;;
+        restore-snapshot) cli_restore_snapshot; exit $? ;;
+        undo) cli_undo; exit $? ;;
+        pkg-reinstall) cli_pkg reinstall; exit $? ;;
+        pkg-remove) cli_pkg remove; exit $? ;;
         audit) cli_audit; exit $? ;;
         dry-run) cli_dry_run; exit $? ;;
         apply) cli_apply; exit $? ;;
