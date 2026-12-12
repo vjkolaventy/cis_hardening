@@ -414,20 +414,20 @@ do_cmd() {
     if ((rc)); then note "    ✘ failed (exit $rc): $*"; logline "exit $rc"; else jrec "C$US$u$US$desc"; fi
     return $rc
 }
-JD=""
+JDF=""
 jdiff_prep() { # before-file after-file (either may be /dev/null) — compare the real files, byte for byte
-    JD=""
+    JDF=""
     [[ -n $JOURNAL && $JOURNAL_OFF == 0 ]] || return 0
-    JD=$RUN_DIR/.jdiff.tmp
-    diff -U0 "$1" "$2" >"$JD" 2>/dev/null
+    JDF=$RUN_DIR/.jdiff.tmp
+    diff -U0 "$1" "$2" >"$JDF" 2>/dev/null
     return 0
 }
 jdiff() { # path existed mode owner → D record pointing at the line diff prepared by jdiff_prep
-    [[ -n $JD ]] || return 0
+    [[ -n $JDF ]] || return 0
     local n=1
     [[ -f $JOURNAL ]] && n=$(($(wc -l <"$JOURNAL") + 1))
-    mv -f "$JD" "$JOURNAL.$n.diff"
-    JD=""
+    mv -f "$JDF" "$JOURNAL.$n.diff"
+    JDF=""
     jrec "D$US$1$US$2$US$3$US$4$US${JOURNAL##*/}.$n.diff"
 }
 
@@ -496,7 +496,7 @@ remove_file() {
     backup_path "$f"
     local wmode wown
     wmode=$(stat -c %a "$f") wown=$(stat -c %U:%G "$f")
-    JD=""
+    JDF=""
     [[ -f $f ]] && jdiff_prep "$f" /dev/null
     if rm -f "$f"; then
         note "  ✎ removed $f"
@@ -554,9 +554,10 @@ kv_text() { # current-text KEY_REGEX "NEW LINE" [HEADER] → KV_NEW
 
 # kv_remove FILE KEY_REGEX — comment out active lines
 kv_remove() {
-    local f=$1 kre=$2 cur new
-    [[ -f $f ]] || return 0
-    cur=$(<"$f")
+    local f=$1 kre=$2 cur new src
+    src=$(planned_src "$f")
+    [[ -f $src ]] || return 0
+    cur=$(<"$src")
     new=$(awk -v k="$kre" 'BEGIN{ re = "^[[:space:]]*" tolower(k) "([[:space:]]|=|$)" }
         { if (tolower($0) ~ re) print "# " $0 "    # disabled by cis-hardening"; else print }' <<<"$cur")
     write_file "$f" "$new"
@@ -730,9 +731,10 @@ load_sshd() {
     done <<<"$out"
 }
 
+declare -A SYSCTL_SRC=()
 load_sysctl_cfg() {
     # systemd-sysctl order: unique basenames sorted, /etc wins over /run over /usr/lib
-    SYSCTL_CFG=()
+    SYSCTL_CFG=() SYSCTL_SRC=()
     local -A pick=()
     local d f b k v line
     for d in /usr/lib/sysctl.d /lib/sysctl.d /usr/local/lib/sysctl.d /run/sysctl.d /etc/sysctl.d; do
@@ -742,6 +744,9 @@ load_sysctl_cfg() {
     while read -r b; do [[ -n $b ]] && files+=("${pick[$b]}"); done < <(printf '%s\n' "${!pick[@]}" | sort)
     # /etc/sysctl.conf is read last by procps when not linked as 99-sysctl.conf
     [[ -f /etc/sysctl.conf && -z ${pick[99-sysctl.conf]:-} ]] && files+=(/etc/sysctl.conf)
+    # UFW applies its own sysctl file every time the firewall starts, after everything else
+    f=$(ufw_sysctl_file)
+    [[ -n $f ]] && files+=("$f")
     for f in "${files[@]}"; do
         [[ -f $f && -r $f ]] || continue # e.g. a dangling 99-sysctl.conf link
         while IFS= read -r line; do
@@ -750,7 +755,7 @@ load_sysctl_cfg() {
             k=${line%%=*} v=${line#*=}
             k=${k//[[:space:]]/} k=${k#-} k=${k//\//.}
             v=${v#"${v%%[![:space:]]*}"} v=${v%"${v##*[![:space:]]}"}
-            [[ -n $k ]] && SYSCTL_CFG[$k]=$v
+            [[ -n $k ]] && SYSCTL_CFG[$k]=$v SYSCTL_SRC[$k]=$f
         done <"$f"
     done
 }
@@ -876,39 +881,154 @@ sysctl_runtime() { # key → SYSCTL_RT (empty if key missing)
     read -r SYSCTL_RT <"$p"
     SYSCTL_RT=${SYSCTL_RT//[[:space:]]/ }
 }
+# A value written as N+ means "N or stricter" (ptrace_scope 1, 2 and 3 all satisfy CIS): a system that is
+# already stricter passes and is never lowered.
+sysctl_ok() { # have want atleast(0|1)
+    if (($3)); then [[ $1 =~ ^[0-9]+$ ]] && (($1 >= $2)); else [[ $1 == "$2" ]]; fi
+}
+# Settings where an interface that already exists keeps its own value, so 'all' and 'default' are not
+# enough: for IPv4 the kernel uses "all OR interface", for IPv6 only the interface value counts.
+sysctl_per_if() { # key → 0 and PI_FAM PI_NAME for net.ipvN.conf.all.<one of those>
+    PI_FAM="" PI_NAME=""
+    case $1 in
+        net.ipv4.conf.all.send_redirects | net.ipv4.conf.all.accept_redirects | net.ipv4.conf.all.secure_redirects) PI_FAM=ipv4 ;;
+        net.ipv6.conf.all.accept_ra | net.ipv6.conf.all.accept_redirects) PI_FAM=ipv6 ;;
+        *) return 1 ;;
+    esac
+    PI_NAME=${1##*.}
+}
+ufw_sysctl_file() { # the sysctl file UFW loads each time the firewall starts (IPT_SYSCTL), if there is one
+    local f
+    f=$(sed -n 's/^[[:space:]]*IPT_SYSCTL=//p' /etc/default/ufw 2>/dev/null | tail -n 1)
+    f=${f//\"/}
+    f=${f//\'/}
+    [[ -n $f && -f $f ]] && echo "$f"
+    return 0
+}
+# Files that are read after ours and would set a key back: files sorted later in /etc/sysctl.d,
+# /etc/sysctl.conf (procps reads it last) and UFW's own sysctl file.
+sysctl_other_files() { # → SOF[]
+    local f b ours=${F_SYSCTL##*/} LC_ALL=C
+    SOF=()
+    for f in /etc/sysctl.d/*.conf; do
+        b=${f##*/}
+        [[ $b > $ours && -f $f && ! -L $f ]] && SOF+=("$f")
+    done
+    [[ -f /etc/sysctl.conf ]] && SOF+=(/etc/sysctl.conf)
+    f=$(ufw_sysctl_file)
+    [[ -n $f ]] && SOF+=("$f")
+    return 0
+}
+sysctl_conflicts() { # key value atleast — comment out lines in those files that set the key to something else
+    local k=$1 v=$2 al=${3:-0} f src cur new kre=${1//./[./]}
+    sysctl_other_files
+    for f in "${SOF[@]}"; do
+        src=$(planned_src "$f")
+        [[ -r $src ]] || continue
+        cur=$(<"$src")
+        new=$(awk -v k="$kre" -v v="$v" -v al="$al" -v by="${F_SYSCTL##*/}" '
+            BEGIN { re = "^[[:space:]]*-?" k "[[:space:]]*=" }
+            { if ($0 ~ re) {
+                  val = $0; sub(/^[^=]*=[[:space:]]*/, "", val); sub(/[[:space:]]*(#.*)?$/, "", val)
+                  if ((al && val + 0 < v + 0) || (!al && val != v)) { print "# " $0 "    # disabled by cis-hardening: set in " by; next } }
+              print }' <<<"$cur")
+        [[ $new == "$cur" ]] && continue
+        write_file "$f" "$new" || return 1
+        note "    ↳ $f set $k to something else — that line is now commented out"
+    done
+    return 0
+}
+ufw_sysctl_sync() { # UFW was just installed or is about to start: do not let its sysctl file undo ours
+    local src line k v
+    src=$(planned_src "$F_SYSCTL")
+    [[ -r $src && -n $(ufw_sysctl_file) ]] || return 0
+    while IFS= read -r line; do
+        line=${line%%#*}
+        [[ $line == *=* && $line != *'*'* ]] || continue
+        k=${line%%=*} v=${line#*=}
+        k=${k//[[:space:]]/} v=${v//[[:space:]]/}
+        [[ -n $k && -n $v ]] || continue
+        sysctl_conflicts "$k" "$v" || return 1
+    done <"$src"
+    return 0
+}
+sysctl_set_ifaces() { # family name value — set it on the interfaces that already exist
+    local p ifn cur inv="" todo=() names=()
+    for p in /proc/sys/net/"$1"/conf/*/"$2"; do
+        ifn=${p%/*}
+        ifn=${ifn##*/}
+        [[ $ifn == all || $ifn == default ]] && continue
+        [[ $ifn =~ ^[A-Za-z0-9._:@-]+$ ]] || continue
+        read -r cur <"$p" 2>/dev/null || continue
+        [[ $cur == "$3" ]] && continue
+        todo+=("$p")
+        names+=("$ifn")
+        inv+="echo '$cur' >'$p' 2>/dev/null; "
+    done
+    ((${#todo[@]})) || return 0
+    if ((DRY_RUN)); then note "  ▸ would also set $2=$3 on the existing interface(s): ${names[*]}"; return 0; fi
+    undo_with "${inv}true"
+    # shellcheck disable=SC2016
+    do_cmd "set $2=$3 on existing interface(s): ${names[*]}" bash -c 'v=$1; shift; rc=0; for p; do echo "$v" >"$p" || rc=1; done; exit $rc' _ "$3" "${todo[@]}"
+}
 audit_sysctl() {
-    local kv k v cfg bad=() note_txt=""
+    local kv k v al cfg src bad=() note_txt="" p ifn cur gk off
     for kv in $1; do
-        k=${kv%%=*} v=${kv#*=}
+        k=${kv%%=*} v=${kv#*=} al=0
+        [[ $v == *+ ]] && v=${v%+} al=1
         if ! sysctl_runtime "$k"; then
             [[ $k == net.ipv6.* ]] && { note_txt=" (IPv6 disabled)"; continue; }
             bad+=("$k unsupported")
             continue
         fi
-        cfg=${SYSCTL_CFG[$k]:-}
-        if [[ $SYSCTL_RT != "$v" ]]; then
-            bad+=("$k=$SYSCTL_RT")
-        elif [[ $cfg != "$v" ]]; then
-            bad+=("$k not persisted")
+        cfg=${SYSCTL_CFG[$k]:-} src=${SYSCTL_SRC[$k]:-}
+        if ! sysctl_ok "$SYSCTL_RT" "$v" "$al"; then
+            if [[ -n $src && $src != "$F_SYSCTL" && $cfg == "$SYSCTL_RT" ]]; then bad+=("$k=$SYSCTL_RT (set by $src)")
+            else bad+=("$k=$SYSCTL_RT"); fi
+        elif ! sysctl_ok "$cfg" "$v" "$al"; then
+            if [[ -n $cfg && -n $src && $src != "$F_SYSCTL" ]]; then bad+=("$k is set back to $cfg by $src")
+            else bad+=("$k not persisted"); fi
+        fi
+        if sysctl_per_if "$k"; then # the interfaces that exist now must have it too
+            off=()
+            for p in /proc/sys/net/"$PI_FAM"/conf/*/"$PI_NAME"; do
+                ifn=${p%/*}
+                ifn=${ifn##*/}
+                [[ $ifn == all || $ifn == default || $ifn == lo ]] && continue
+                read -r cur <"$p" 2>/dev/null || continue
+                [[ $cur == "$v" ]] || off+=("$ifn")
+            done
+            gk="net.$PI_FAM.conf.*.$PI_NAME"
+            if ((${#off[@]})); then bad+=("${k%%.conf.*}: $PI_NAME is not $v on ${off[*]:0:4}")
+            elif [[ ${SYSCTL_CFG[$gk]:-} != "$v" ]]; then bad+=("$PI_NAME not persisted for interfaces that already exist"); fi
         fi
     done
-    if ((${#bad[@]})); then DETAIL="${bad[*]}"; return 1; fi
+    if ((${#bad[@]})); then join_dot "${bad[@]}"; DETAIL=$JD; return 1; fi
     DETAIL="all values set$note_txt"
     return 0
 }
 apply_sysctl() {
-    local kv k v
+    local kv k v al gk
     for kv in $1; do
-        k=${kv%%=*} v=${kv#*=}
+        k=${kv%%=*} v=${kv#*=} al=0
+        [[ $v == *+ ]] && v=${v%+} al=1
+        # "N or stricter": keep a value that is already stricter instead of lowering it
+        if ((al)) && sysctl_runtime "$k" && sysctl_ok "$SYSCTL_RT" "$v" 1; then v=$SYSCTL_RT; fi
         kv_edit "$F_SYSCTL" "${k//./\\.}" "$k = $v" "$MANAGED_HDR" || return 1
-        if sysctl_runtime "$k"; then
-            undo_with "sysctl -q -w $k='$SYSCTL_RT'"
+        sysctl_conflicts "$k" "$v" "$al" || return 1
+        if sysctl_runtime "$k" && [[ $SYSCTL_RT != "$v" ]]; then
+            undo_with "sysctl -q -w $k='$SYSCTL_RT' 2>/dev/null || true"
             do_cmd "set $k=$v now" sysctl -q -w "$k=$v"
+        fi
+        if sysctl_per_if "$k"; then
+            gk="net.$PI_FAM.conf.*.$PI_NAME"
+            kv_edit "$F_SYSCTL" "net[.]${PI_FAM}[.]conf[.][*][.]${PI_NAME}" "$gk = $v" "$MANAGED_HDR" || return 1
+            sysctl_set_ifaces "$PI_FAM" "$PI_NAME" "$v"
         fi
     done
     return 0
 }
-fix_sysctl() { echo "Writes the values to $F_SYSCTL (sorted last so it wins) and sets them on the running kernel."; }
+fix_sysctl() { echo "Writes the values to $F_SYSCTL (sorted last so it wins) and sets them on the running kernel, including the network interfaces that already exist. A line in a later file, /etc/sysctl.conf or UFW's own sysctl file that would set the value back is commented out."; }
 
 # ---- sshd ----------------------------------------------------------------------
 SSH_WEAK_CIPHERS="3des-cbc aes128-cbc aes192-cbc aes256-cbc arcfour arcfour128 arcfour256 blowfish-cbc cast128-cbc rijndael-cbc@lysator.liu.se"
@@ -957,6 +1077,8 @@ audit_sshd() {
     IFS=';' read -ra _specs <<<"$1"
     for spec in "${_specs[@]}"; do
         IFS='|' read -r key op want line <<<"$spec"
+        # you chose to allow forwarding: the single switches are then left to your own sshd configuration
+        [[ $key != disableforwarding && ${OVR[$CUR_ID:disableforwarding]:-} == no ]] && continue
         if [[ -z ${SSHD[$key]+x} ]]; then bad+=("$key unknown to this sshd"); continue; fi
         ov=${OVR[$CUR_ID:$key]:-}
         if [[ -n $ov ]]; then # you chose your own value for this one
@@ -1001,6 +1123,10 @@ apply_sshd() {
             "KexAlgorithms AUTO") line="KexAlgorithms $(ssh_supported_list kex "$SSH_PREF_KEX")" ;;
         esac
         [[ -n ${OVR[$CUR_ID:$key]:-} ]] && line="${line%% *} ${OVR[$CUR_ID:$key]}" # your own value
+        if [[ $key != disableforwarding && ${OVR[$CUR_ID:disableforwarding]:-} == no ]]; then
+            kv_remove "$F_SSHD" "${line%% *}" || return 1 # forwarding allowed by you: take our line out again
+            continue
+        fi
         kv_edit "$F_SSHD" "${line%% *}" "$line" "$MANAGED_HDR" || return 1
     done
     flag sshd
@@ -1077,7 +1203,12 @@ audit_pkg_present() {
     DETAIL="installed"
     return 0
 }
-apply_pkg_present() { apt_install $1; }
+apply_pkg_present() {
+    # shellcheck disable=SC2086
+    apt_install $1 || return 1
+    [[ " $1 " == *" ufw "* ]] && { ufw_sysctl_sync || return 1; }
+    return 0
+}
 fix_pkg_present() { echo "Installs the package(s) with apt."; }
 
 audit_svc() {
@@ -1525,6 +1656,7 @@ apply_x_ufw_active() {
         IFS=',' read -ra _xp <<<"$EXTRA_PORTS"
         for p in "${_xp[@]}"; do ufw_rule "allow $p" allow "$p" comment 'cis-hardening'; done
     fi
+    ufw_sysctl_sync || return 1 # UFW applies its own sysctl file when it starts
     if systemctl is-enabled --quiet ufw 2>/dev/null; then undo_none; else undo_with "systemctl disable ufw"; fi
     do_cmd "enable ufw at boot" systemctl enable ufw
     # recorded last, so an undo switches the firewall off before it deletes the SSH rule
@@ -2958,7 +3090,7 @@ reg 1.3.1.4 1 2 SW fn aa_enforce "All AppArmor profiles enforcing" "Apps with in
 reg 1.4.1 1 1 SW fn grub_pw "Bootloader password set" "" "Without a GRUB password anyone at the console can edit boot parameters (e.g. init=/bin/bash). Set it manually: grub-mkpasswd-pbkdf2 then /etc/grub.d/40_custom."
 reg 1.4.2 1 1 SW perm "/boot/grub/grub.cfg|0600|root|root" "Bootloader config readable by root only" "" "grub.cfg can reveal boot parameters and password hashes."
 reg 1.5.1 1 1 SW sysctl "kernel.randomize_va_space=2" "Address space layout randomisation (ASLR) enabled" "" "Randomising memory layout makes memory-corruption exploits far harder to write."
-reg 1.5.2 1 1 SW sysctl "kernel.yama.ptrace_scope=1" "ptrace restricted to parent processes" "" "Stops one process from attaching to and reading the memory of another process it did not start."
+reg 1.5.2 1 1 SW sysctl "kernel.yama.ptrace_scope=1+" "ptrace restricted to parent processes" "" "Stops one process from attaching to and reading the memory of another process it did not start."
 reg 1.5.3 1 1 SW fn coredump "Core dumps restricted" "" "Core dumps can contain passwords and keys; SUID programs must never dump core."
 reg 1.5.4 1 1 SW pkg_absent "prelink" "prelink not installed" "" "prelink modifies binaries, which interferes with integrity checking (AIDE)."
 reg 1.5.5 1 1 SW fn apport "Automatic error reporting (Apport) disabled" "" "Apport collects crash data that may contain sensitive information and sends it off the machine."
@@ -3026,7 +3158,7 @@ reg 3.3.6 3 1 SW sysctl "net.ipv4.conf.all.secure_redirects=0 net.ipv4.conf.defa
 reg 3.3.7 3 1 SW sysctl "net.ipv4.conf.all.rp_filter=1 net.ipv4.conf.default.rp_filter=1" "Reverse path filtering enabled" "Asymmetric routing setups may drop traffic" "Drops packets whose source address could not be routed back out of the arriving interface (anti-spoofing)."
 reg 3.3.8 3 1 SW sysctl "net.ipv4.conf.all.accept_source_route=0 net.ipv4.conf.default.accept_source_route=0 net.ipv6.conf.all.accept_source_route=0 net.ipv6.conf.default.accept_source_route=0" "Source-routed packets not accepted" "" "Source routing lets the sender choose the path, which can bypass network controls."
 reg 3.3.9 3 1 SW sysctl "net.ipv4.conf.all.log_martians=1 net.ipv4.conf.default.log_martians=1" "Suspicious packets logged" "" "Logs packets with impossible source addresses, an early sign of spoofing."
-reg 3.3.10 3 1 SW sysctl "net.ipv4.tcp_syncookies=1" "TCP SYN cookies enabled" "" "Keeps the host reachable during a SYN-flood attack."
+reg 3.3.10 3 1 SW sysctl "net.ipv4.tcp_syncookies=1+" "TCP SYN cookies enabled" "" "Keeps the host reachable during a SYN-flood attack."
 reg 3.3.11 3 1 SW sysctl "net.ipv6.conf.all.accept_ra=0 net.ipv6.conf.default.accept_ra=0" "IPv6 router advertisements not accepted" "Breaks SLAAC IPv6 addressing" "Rogue router advertisements can redirect IPv6 traffic. Use static IPv6 or DHCPv6 instead."
 
 # ── 4 Host Firewall ───────────────────────────────────────────────────────────────
@@ -3048,7 +3180,7 @@ reg 5.1.4 5 1 SW fn ssh_access "SSH access limited to a group" "Only members of 
 reg 5.1.5 5 1 SW sshd "banner|eq|/etc/issue.net|Banner /etc/issue.net" "SSH warning banner shown" "" "$SSHTXT Displays the legal warning before authentication."
 reg 5.1.6 5 1 SW sshd "ciphers|noweak|$SSH_WEAK_CIPHERS|Ciphers AUTO" "SSH uses strong ciphers only" "Very old SSH clients may fail" "$SSHTXT CBC-mode and arcfour/3DES ciphers are removed; only GCM, ChaCha20 and CTR remain."
 reg 5.1.7 5 1 SW sshd "clientaliveinterval|gt0||ClientAliveInterval 15;clientalivecountmax|gt0||ClientAliveCountMax 3" "SSH idle sessions are timed out" "" "$SSHTXT Dead or idle connections are dropped after 45 seconds of no response."
-reg 5.1.8 5 S1W2 SW sshd "disableforwarding|eq|yes|DisableForwarding yes" "SSH forwarding disabled" "Breaks SSH tunnels / port forwarding" "$SSHTXT Disables X11, agent, TCP and socket forwarding, which can be used to tunnel around firewalls."
+reg 5.1.8 5 S1W2 SW sshd "disableforwarding|eq|yes|DisableForwarding yes;x11forwarding|eq|no|X11Forwarding no;allowtcpforwarding|eq|no|AllowTcpForwarding no;allowagentforwarding|eq|no|AllowAgentForwarding no;allowstreamlocalforwarding|eq|no|AllowStreamLocalForwarding no;permittunnel|eq|no|PermitTunnel no;gatewayports|eq|no|GatewayPorts no" "SSH forwarding disabled (X11, agent, TCP, tunnels)" "Breaks SSH tunnels, port forwarding, X11 programs and VS Code Remote-SSH" "$SSHTXT Forwarding can be used to tunnel around firewalls. CIS asks for DisableForwarding yes; each kind is also switched off by name, because OpenSSH before 10.0 did not turn off X11 and agent forwarding with DisableForwarding alone (CVE-2025-32728), and 'sshd -T' and security scanners report the individual switches."
 reg 5.1.9 5 1 SW sshd "gssapiauthentication|eq|no|GSSAPIAuthentication no" "SSH GSSAPI authentication disabled" "Breaks Kerberos SSO logins" "$SSHTXT"
 reg 5.1.10 5 1 SW sshd "hostbasedauthentication|eq|no|HostbasedAuthentication no" "SSH host-based authentication disabled" "" "$SSHTXT Trusting other hosts' identity is weaker than user authentication."
 reg 5.1.11 5 1 SW sshd "ignorerhosts|eq|yes|IgnoreRhosts yes" "SSH ignores .rhosts files" "" "$SSHTXT"
@@ -3188,7 +3320,7 @@ reg X.7 X 1 SW fn ssh_nopass "SSH key-only logins" "Lockout risk without a worki
 reg X.8 X 1 SW fn lock_root "Lock root password" "" "Root can then only be reached through sudo by an admin."
 reg X.9 X 1 SW fn ipv6_off "Disable IPv6" "Breaks IPv6 connectivity" "Only if the host does not use IPv6. CIS itself only asks you to decide."
 reg X.10 X 1 SW sysctl "net.ipv4.icmp_echo_ignore_all=1" "Ignore all ping requests" "Breaks monitoring that relies on ping" "Hides the host from simple ping sweeps."
-reg X.11 X 1 SW sysctl "kernel.kptr_restrict=2 kernel.dmesg_restrict=1 kernel.unprivileged_bpf_disabled=1 net.core.bpf_jit_harden=2 kernel.sysrq=0 dev.tty.ldisc_autoload=0 fs.protected_fifos=2 fs.protected_regular=2 fs.protected_symlinks=1 fs.protected_hardlinks=1" "Extra kernel hardening" "" "Hides kernel pointers and logs from users, restricts eBPF and SysRq, and protects files in sticky directories."
+reg X.11 X 1 SW sysctl "kernel.kptr_restrict=2 kernel.dmesg_restrict=1 kernel.unprivileged_bpf_disabled=1+ net.core.bpf_jit_harden=2 kernel.sysrq=0 dev.tty.ldisc_autoload=0 fs.protected_fifos=2 fs.protected_regular=2 fs.protected_symlinks=1 fs.protected_hardlinks=1" "Extra kernel hardening" "" "Hides kernel pointers and logs from users, restricts eBPF and SysRq, and protects files in sticky directories."
 reg X.12 X 1 SW mod "firewire_core firewire_ohci pcspkr floppy joydev" "Disable unused hardware modules" "" "FireWire (DMA attacks), PC speaker, floppy and joystick drivers are not needed on servers."
 }
 
@@ -3929,6 +4061,18 @@ SCORE=0 SCORE_BEFORE=-1
 CNT_PASS=0 CNT_FAIL=0 CNT_MAN=0 CNT_NA=0 CNT_PEND=0
 DISK_LOW=()
 
+ra_in_use() { # → RA_DEV: an interface whose kernel accepts router advertisements and has a default route from one
+    local d dev
+    RA_DEV=""
+    have ip || return 1
+    while read -r d; do
+        [[ $d == *" proto ra"* ]] || continue
+        dev=$(sed -n 's/.* dev \([^ ]*\).*/\1/p' <<<"$d")
+        [[ -n $dev && -r /proc/sys/net/ipv6/conf/$dev/accept_ra ]] || continue
+        if (($(<"/proc/sys/net/ipv6/conf/$dev/accept_ra") > 0)); then RA_DEV=$dev; return 0; fi
+    done < <(timeout 5 ip -6 route show default 2>/dev/null)
+    return 1
+}
 audit_one() {
     local i=$1 rc
     DETAIL="" INUSE=0 CUSTOM=0
@@ -3941,6 +4085,11 @@ audit_one() {
     esac
     # forwarding enabled usually means a container host / router on purpose
     [[ ${C_ID[i]} == 3.3.1 && $rc == 1 ]] && INUSE=1
+    # this host gets its IPv6 default route from router advertisements: switching them off would cut IPv6
+    if [[ ${C_ID[i]} == 3.3.11 && $rc == 1 ]] && ra_in_use; then
+        INUSE=1
+        DETAIL+=" — in use: the IPv6 default route on $RA_DEV comes from a router advertisement"
+    fi
     # you chose to rotate audit logs: the CIS "keep all" control is left alone
     if [[ ${C_ID[i]} == 6.2.2.1 && $rc == 1 && $AUDIT_LOG_POLICY == rotate ]]; then
         INUSE=1

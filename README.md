@@ -109,6 +109,15 @@ Unattended example: `sudo ./cis_hardening.sh --apply --yes --profile l1-server -
 | **7 System Maintenance** (16) | account database permissions, world-writable/unowned/SUID review, shadowed and empty passwords, duplicates, home directories and dot files |
 | **X Extras** (12) | the v1 features beyond CIS: Fail2Ban, unattended upgrades, ClamAV, chkrootkit, Lynis, key-only SSH, root lock, IPv6 off, ping off, extra kernel hardening, unused hardware modules — plus **undoing risky v1.0 settings** |
 
+### SSH forwarding and kernel network settings
+
+- **5.1.8 SSH forwarding** sets `DisableForwarding yes`, as CIS asks, and also switches each kind off by name: `X11Forwarding`, `AllowTcpForwarding`, `AllowAgentForwarding`, `AllowStreamLocalForwarding`, `PermitTunnel` and `GatewayPorts` are all set to `no`. OpenSSH before 10.0 did not turn off X11 and agent forwarding with `DisableForwarding` alone (CVE-2025-32728), and `sshd -T` and security scanners report the single switches. It breaks SSH tunnels, X11 programs and VS Code Remote-SSH; if you need those, set *Block SSH forwarding* to `no` under Change → SSH login.
+- **Kernel settings (sysctl)** are written to `/etc/sysctl.d/99-zz-cis-hardening.conf` and set on the running kernel. Three things make them stick:
+  - *Interfaces that already exist.* For redirects (sending, accepting, "secure") and IPv6 router advertisements the kernel looks at each interface's own value, so `all` and `default` alone leave an existing interface unchanged. The script also sets every existing interface and writes a `net.ipv4.conf.*.…` line so they are set again at boot. The audit reports an interface that still differs.
+  - *UFW.* UFW applies its own `/etc/ufw/sysctl.conf` every time the firewall starts, which switches martian logging back off. Lines there, in `/etc/sysctl.conf` or in a later file in `/etc/sysctl.d` that would set a value back are commented out, and the audit names the file when one does.
+  - *Stricter values are kept.* `kernel.yama.ptrace_scope`, `net.ipv4.tcp_syncookies` and `kernel.unprivileged_bpf_disabled` pass at the CIS value or stricter and are never lowered.
+- **3.3.11 IPv6 router advertisements** is not pre-selected when this host's IPv6 default route comes from a router advertisement, because switching them off would cut IPv6.
+
 ### Disk space, log rotation and remote logging
 
 Logging, auditing, antivirus signatures and package caches all grow under `/var`. A partition that is too small fills up, and with strict auditing a full audit partition stops the system. Section 6 has nine optional extras (marked `+`, not scored) for this:
