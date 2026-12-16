@@ -15,7 +15,19 @@
 <h3 align="center">AUREUM CIS HARDENING v2 · MISSION CONTROL</h3>
 <p align="center">Interactive CIS benchmark audit, dry-run and hardening for Debian 12 / 13 and Ubuntu 22.04 / 24.04 / 26.04 LTS — one Bash file, no dependencies.</p>
 
-![Mission Control](docs/img/mission-control.png)
+<p align="center"><sub>An independent open-source project — not affiliated with or endorsed by the Center for Internet Security. See <a href="#status-disclaimer-and-trademarks">Status, disclaimer and trademarks</a>.</sub></p>
+
+![Aureum CIS Hardening: scan, browse the controls, pick a profile, dry run and read the plan](docs/img/demo.gif)
+
+## Why this one
+
+- **One file, nothing to install.** Pure Bash. Download it, read it, run it.
+- **You see every control before anything changes.** Each one says why it matters, what Apply would change and what it might break.
+- **A dry run shows the exact plan**: every file diff and every command, with nothing changed.
+- **Everything can be put back.** A snapshot of `/etc` before every Apply, undo for a whole run or a single setting, and reinstall for removed packages.
+- **It is careful about lock-outs.** SSH changes are validated before they take effect, the firewall always allows your SSH port first, and controls with side effects are never selected for you.
+
+It is made for one machine at a time with a person at the keyboard. For audit-only reports, [Lynis](https://github.com/CISOfy/lynis) is a good companion; for a fleet, configuration management or OpenSCAP is the better tool.
 
 ## What's new in v2
 
@@ -29,7 +41,7 @@
 ## Quick start
 
 ```bash
-wget https://raw.githubusercontent.com/vjkolaventy/cis_hardening/refs/heads/claude/v2/cis_hardening.sh
+wget -O cis_hardening.sh https://raw.githubusercontent.com/vjkolaventy/cis_hardening/main/cis_hardening.sh
 chmod +x cis_hardening.sh
 
 sudo ./cis_hardening.sh             # Mission Control (interactive)
@@ -38,6 +50,8 @@ sudo ./cis_hardening.sh --dry-run   # exact plan, nothing changed
 ```
 
 Run it with `sudo` from your normal admin account (not a root login) — the script uses `$SUDO_USER` to keep you in the SSH allow-group and to refuse root-locking or key-only SSH when that would lock you out. The terminal must be at least 100×28.
+
+To check your download, compare `sha256sum cis_hardening.sh` with the checksum on the [release page](https://github.com/vjkolaventy/cis_hardening/releases) of the version you fetched (each release lists the download link for exactly that version).
 
 > **WARNING:** Hardening changes how people and programs can log in. Take a snapshot or backup, keep a second session (or console access) open, and dry-run first. Use at your own risk.
 
@@ -226,6 +240,19 @@ My personal preference is the Debian netinst image with only OpenSSH server. Cre
 | /var/log, /var/log/audit | ✓ | ✓ | ✓ |
 | /home | ✓ | | ✓ |
 | /var | ✓ | | ✓ |
+
+## Status, disclaimer and trademarks
+
+- **Status.** v2 is new. Most testing so far has been on Ubuntu 24.04; Debian 12 / 13 and Ubuntu 22.04 / 26.04 have had less. Start with an audit and a dry run, try it on a test machine before a production one, and please [open an issue](https://github.com/vjkolaventy/cis_hardening/issues) if something is off.
+- **Independent project.** This script is not affiliated with, sponsored by or endorsed by the Center for Internet Security. "CIS" and "CIS Benchmarks" are trademarks of the Center for Internet Security, Inc.
+- **Aligned with, not certified.** Controls follow the published benchmark guidance and its section numbering. A passing score here is not a CIS-CAT assessment and is not evidence of compliance for an audit. The benchmarks themselves are available from [cisecurity.org](https://www.cisecurity.org/cis-benchmarks).
+- **No warranty.** The script is provided as is under the [GPL-3.0 licence](LICENSE). You are responsible for what it changes on your systems.
+
+## Feedback and security reports
+
+- Bugs, wrong results and ideas: [issues](https://github.com/vjkolaventy/cis_hardening/issues). Include the distribution, the control ID and the report from `/var/backups/cis-hardening/run-<id>/report.txt` if you have one.
+- Security problems: please report them privately as described in [SECURITY.md](SECURITY.md).
+- What changed between versions: [CHANGELOG.md](CHANGELOG.md).
 
 ## Requirements
 
