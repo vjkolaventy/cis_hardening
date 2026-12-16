@@ -1,0 +1,25 @@
+name: Check script
+
+# Runs on every push and pull request. Nothing here applies the script: it is only parsed and linted.
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: Syntax and shellcheck
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Bash syntax
+        run: bash -n cis_hardening.sh
+      - name: shellcheck (errors)
+        run: shellcheck -S error cis_hardening.sh
+      - name: Script starts and prints its help
+        run: bash cis_hardening.sh --help >/dev/null
