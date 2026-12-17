@@ -29,7 +29,7 @@
 ## Quick start
 
 ```bash
-wget https://raw.githubusercontent.com/vjkolaventy/cis_hardening/refs/heads/claude/v2/cis_hardening.sh
+wget https://raw.githubusercontent.com/vjkolaventy/cis_hardening/refs/heads/main/cis_hardening.sh
 chmod +x cis_hardening.sh
 
 sudo ./cis_hardening.sh             # Mission Control (interactive)
@@ -96,7 +96,23 @@ Status icons: ✔ pass · ✘ fail · ◆ review (manual check) · ○ not appli
 
 Unattended example: `sudo ./cis_hardening.sh --apply --yes --profile l1-server --controls 3.3,5.1,5.3`
 
-## What it covers (226 controls)
+### Lynis before and after Apply
+
+After you confirm Apply, Mission Control and the interactive CLI ask whether to run a baseline Lynis audit. They ask again after activating the selected controls, even if some controls failed. Accept either prompt or both. If Lynis is missing, the prompt explains that accepting installs it through APT first. The baseline then includes the audit tool. The second scan reflects the running system before any reboot.
+
+Each scan shows its Lynis version, hardening index, tests executed, warnings and suggestions. When both finish, the summary lists findings seen only before or only after. Check the test counts when interpreting differences, since applicable tests can change. The Apply report links to the private `lynis.*/summary.txt` under its run directory. Each phase also keeps its own full `report.dat`, `lynis.log` and console output. An incomplete scan is identified and hardening continues.
+
+For unattended Apply, add `--lynis` to request both scans and authorize installation of the audit tool if needed. By default `--apply --yes` skips the optional scans. `--no-lynis` also skips the interactive prompts. Audit, dry run and restore keep their existing behavior.
+
+| Lynis check | Selectable Aureum control |
+|---|---|
+| PKGS-7370, periodic Debian package checksum verification | X.13 installs debsums and configures weekly checks unless daily, weekly or monthly checks are already configured. Control 2.4.1.1 checks the cron daemon. |
+| PKGS-7394, visibility of upgradeable packages | X.14 installs apt-show-versions. The operator decides when to upgrade. |
+| Package update hygiene | X.3 checks APT's effective periodic configuration for package-list refresh and unattended upgrades. |
+
+Other Lynis findings depend on installed services, the host and the Lynis profile. Use the retained findings to review them individually. [Upstream package tests](https://github.com/CISOfy/lynis/blob/master/include/tests_ports_packages) · [Lynis documentation](https://cisofy.com/documentation/lynis/)
+
+## What it covers (228 controls)
 
 | Section | Highlights |
 |---|---|
@@ -107,7 +123,7 @@ Unattended example: `sudo ./cis_hardening.sh --apply --yes --profile l1-server -
 | **5 Access Control** (60 + 2FA) | 22 sshd settings (strong ciphers/MACs/KEX detected per OpenSSH version), sudo (`use_pty`, log, timeout), su restriction, pam_faillock, pwquality, pwhistory, `nullok`, yescrypt, login.defs, root and system accounts, TMOUT, umask |
 | **6 Logging & Auditing** (34 + 9 extras) | journald, log permissions, auditd with the full CIS rule set (per-CPU syscall filtering, immutable mode), AIDE with audit-tool protection; plus disk-space warnings, log retention sized to the disk and remote logging (see below) |
 | **7 System Maintenance** (16) | account database permissions, world-writable/unowned/SUID review, shadowed and empty passwords, duplicates, home directories and dot files |
-| **X Extras** (12) | the v1 features beyond CIS: Fail2Ban, unattended upgrades, ClamAV, chkrootkit, Lynis, key-only SSH, root lock, IPv6 off, ping off, extra kernel hardening, unused hardware modules — plus **undoing risky v1.0 settings** |
+| **X Extras** (14) | the v1 features beyond CIS: Fail2Ban, unattended upgrades, ClamAV, chkrootkit, Lynis, key-only SSH, root lock, IPv6 off, ping off, extra kernel hardening, unused hardware modules, scheduled debsums checks and package update visibility — plus **undoing risky v1.0 settings** |
 
 ### SSH forwarding and kernel network settings
 
