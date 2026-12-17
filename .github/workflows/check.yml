@@ -30,7 +30,11 @@ jobs:
     name: Lynis before and after Apply
     runs-on: ubuntu-latest
     timeout-minutes: 20
-    container: debian:13
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ['debian:13', 'ubuntu:24.04']
+    container: ${{ matrix.image }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -39,6 +43,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          export DEBIAN_FRONTEND=noninteractive
           apt-get update -qq
           apt-get install -y -qq --no-install-recommends procps iproute2
           bash cis_hardening.sh --force --apply --yes --lynis --controls X.13,X.14 > /tmp/apply.log 2>&1 || { tail -60 /tmp/apply.log; exit 1; }
@@ -47,8 +52,12 @@ jobs:
           [[ ${#dirs[@]} == 1 ]]
           dir=${dirs[0]}
           for phase in before after; do
-            test -s "$dir/$phase/metrics" || { tail -30 "$dir/$phase/console.log"; exit 1; }
+            test -s "$dir/$phase/metrics" || { tail -12 "$dir/$phase/console.log"; grep -E '^(lynis_version|hardening_index|lynis_tests_done|report_datetime_end)=' "$dir/$phase/report.dat"; exit 1; }
             printf '%s ' "$phase"; cat "$dir/$phase/metrics"
+          done
+          for phase in before after; do
+            echo "Package findings ($phase):"
+            grep -E ' (PKGS-7370|PKGS-7394) ' "$dir/$phase/findings.txt" || true
           done
           test -x /usr/bin/apt-show-versions
           grep -Eq '^CRON_CHECK="?(daily|weekly|monthly)"?$' /etc/default/debsums

@@ -18,7 +18,8 @@ while (($#)); do
 done
 {
     echo lynis_version=3.1.1
-    echo tests_executed=250
+    echo lynis_tests_done=250
+    echo 'tests_executed=TEST-1234|TEST-5678|'
     echo report_datetime_end=completed
     if [[ $report == */before/* ]]; then
         echo hardening_index=0
@@ -53,3 +54,12 @@ sed -i '/echo report_datetime_end/d' "$RUN_DIR/fixture"
 lynis_offer after cli >/dev/null
 grep -q 'after *Incomplete' "$lynis_dir/summary.txt" || fail "partial report"
 [[ ! -e $lynis_dir/after/metrics ]] || fail "partial scan accepted"
+
+pkg_installed() { return 0; }
+apt-config() {
+    printf '%s\n' 'APT::Periodic::Update-Package-Lists "1";' 'APT::Periodic::Unattended-Upgrade "1";' "APT::Periodic::Enable \"$periodic\";"
+}
+periodic=0
+if audit_x_autoupd; then fail "disabled periodic updates passed"; fi
+periodic=1
+audit_x_autoupd || fail "effective daily settings"

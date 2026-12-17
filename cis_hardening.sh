@@ -4469,7 +4469,7 @@ lynis_collect() (
     LC_ALL=C awk -F= '
         $1 == "lynis_version" && $2 ~ /^[0-9][0-9A-Za-z.+~-]*$/ {version=$2}
         $1 == "hardening_index" && $2 ~ /^[0-9]+$/ && $2+0 <= 100 {index_value=$2; score_seen=1}
-        $1 == "tests_executed" && $2 ~ /^[0-9]+$/ && $2+0 > 0 {tests=$2}
+        $1 == "lynis_tests_done" && $2 ~ /^[0-9]+$/ && $2+0 > 0 {tests=$2}
         $1 == "report_datetime_end" && length($2) {ended=1}
         /^warning\[\]=/ {warnings++}
         /^suggestion\[\]=/ {suggestions++}
