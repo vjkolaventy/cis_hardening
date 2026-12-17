@@ -2524,7 +2524,7 @@ audit_x_debsums() {
 apply_x_debsums() {
     apt_install debsums || return 1
     audit_x_debsums && return 0
-    kv_edit /etc/default/debsums CRON_CHECK 'CRON_CHECK="weekly"'
+    kv_edit /etc/default/debsums CRON_CHECK 'CRON_CHECK=weekly'
 }
 FIX[debsums]="Installs debsums and enables weekly checks, preserving an existing active schedule."
 

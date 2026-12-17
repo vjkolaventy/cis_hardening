@@ -59,6 +59,10 @@ jobs:
             echo "Package findings ($phase):"
             grep -E ' (PKGS-7370|PKGS-7394) ' "$dir/$phase/findings.txt" || true
           done
+          if grep -E ' PKGS-7370 | PKGS-7394 .*Install package apt-show-versions' "$dir/after/findings.txt"; then
+            echo 'A targeted Lynis package finding persisted.'
+            exit 1
+          fi
           test -x /usr/bin/apt-show-versions
           grep -Eq '^CRON_CHECK="?(daily|weekly|monthly)"?$' /etc/default/debsums
           grep -q '^Only reported after' "$dir/summary.txt"
