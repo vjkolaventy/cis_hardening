@@ -47,6 +47,7 @@ F_PROFILE_2FA=/etc/profile.d/99-cis-2fa-setup.sh # sorts last: quitting it skips
 MODE=""            # tui | audit | dry-run | apply | restore | list | list-runs
 DRY_RUN=0
 ASSUME_YES=0
+LYNIS_MODE=ask
 NO_COLOR=0
 FORCE=0
 PROFILE_LVL=1      # 1 | 2
@@ -175,6 +176,8 @@ ${BLD}OPTIONS${R}
       --no-color        disable colours in text output
       --force           allow apply on an unsupported OS or inside a container
   -y, --yes             do not ask for confirmation (apply mode)
+      --lynis           run both Lynis audits on Apply; install the tool if needed
+      --no-lynis        skip both Lynis audits
   -h, --help            show this help
 
 ${BLD}EXIT CODES${R}  0 = all selected checks pass · 3 = findings remain · 1 = error
@@ -219,6 +222,8 @@ parse_args() {
             --report) REPORT_FILE=${2:-}; shift ;;
             --no-color) NO_COLOR=1 ;;
             --force) FORCE=1 ;;
+            --lynis) LYNIS_MODE=run ;;
+            --no-lynis) LYNIS_MODE=skip ;;
             -y | --yes) ASSUME_YES=1 ;;
             -h | --help) MODE=help ;;
             *) die "unknown option '$1' (see --help)" 2 ;;
@@ -2507,16 +2512,39 @@ apply_x_chkrootkit() {
     fi
 }
 FIX[chkrootkit]="Installs chkrootkit and schedules a daily scan."
+audit_x_debsums() {
+    pkg_installed debsums || { DETAIL="debsums not installed"; return 1; }
+    local interval
+    interval=$(awk -F= '/^[[:space:]]*CRON_CHECK=/ {v=$2; sub(/[[:space:]]*#.*/, "", v); gsub(/["\047[:space:]]/, "", v)} END {print v}' /etc/default/debsums 2>/dev/null)
+    if [[ $interval == @(daily|weekly|monthly) && -x /etc/cron.$interval/debsums ]]; then
+        DETAIL="$interval via cron"; return 0
+    fi
+    DETAIL="package checks are not scheduled"; return 1
+}
+apply_x_debsums() {
+    apt_install debsums || return 1
+    audit_x_debsums && return 0
+    kv_edit /etc/default/debsums CRON_CHECK 'CRON_CHECK=weekly'
+}
+FIX[debsums]="Installs debsums and enables weekly checks, preserving an existing active schedule."
+
 audit_x_autoupd() {
     pkg_installed unattended-upgrades || { DETAIL="not installed"; return 1; }
-    kv_effective 'APT::Periodic::Unattended-Upgrade' /etc/apt/apt.conf.d/*
-    [[ $KV_VAL == *'"1"'* ]] && { DETAIL="daily security updates"; return 0; }
-    DETAIL="installed, not enabled"
+    if apt-config dump | awk '
+        { key=tolower($1); value=$2; gsub(/[";]/, "", value)
+          if (key=="apt::periodic::enable") enabled=value
+          if (key=="apt::periodic::update-package-lists") refresh=value
+          if (key=="apt::periodic::unattended-upgrade") upgrade=value }
+        END {exit !((enabled=="" || enabled=="1") && (refresh=="1" || refresh=="always") && (upgrade=="1" || upgrade=="always"))}'; then
+        DETAIL="daily package refresh and unattended upgrades configured"; return 0
+    fi
+    DETAIL="APT periodic refresh or unattended upgrades disabled or not daily"
     return 1
 }
 apply_x_autoupd() {
     apt_install unattended-upgrades || return 1
-    write_file /etc/apt/apt.conf.d/20auto-upgrades 'APT::Periodic::Update-Package-Lists "1";
+    write_file /etc/apt/apt.conf.d/99-zz-cis-periodic 'APT::Periodic::Enable "1";
+APT::Periodic::Update-Package-Lists "1";
 APT::Periodic::Unattended-Upgrade "1";' 0644
 }
 FIX[autoupd]="Installs unattended-upgrades and enables daily security updates."
@@ -3322,6 +3350,8 @@ reg X.9 X 1 SW fn ipv6_off "Disable IPv6" "Breaks IPv6 connectivity" "Only if th
 reg X.10 X 1 SW sysctl "net.ipv4.icmp_echo_ignore_all=1" "Ignore all ping requests" "Breaks monitoring that relies on ping" "Hides the host from simple ping sweeps."
 reg X.11 X 1 SW sysctl "kernel.kptr_restrict=2 kernel.dmesg_restrict=1 kernel.unprivileged_bpf_disabled=1+ net.core.bpf_jit_harden=2 kernel.sysrq=0 dev.tty.ldisc_autoload=0 fs.protected_fifos=2 fs.protected_regular=2 fs.protected_symlinks=1 fs.protected_hardlinks=1" "Extra kernel hardening" "" "Hides kernel pointers and logs from users, restricts eBPF and SysRq, and protects files in sticky directories."
 reg X.12 X 1 SW mod "firewire_core firewire_ohci pcspkr floppy joydev" "Disable unused hardware modules" "" "FireWire (DMA attacks), PC speaker, floppy and joystick drivers are not needed on servers."
+reg X.13 X 1 SW fn debsums "Schedule package integrity checks (debsums)" "Periodic scans use disk I/O" "Lynis PKGS-7370. Enables the packaged cron check. Control 2.4.1.1 checks the cron service."
+reg X.14 X 1 SW pkg_present "apt-show-versions" "Enable package update visibility" "" "Lynis PKGS-7394 uses apt-show-versions to list upgradeable packages."
 }
 
 # ---- registry helpers ----------------------------------------------------------
@@ -4411,7 +4441,123 @@ apply_guard() {
     if in_container && ((!FORCE)); then die "this looks like a container ($VIRT). Harden the host instead, or use --force."; fi
 }
 
+# Lynis writes a fresh log and report for each audit. Keep both phases together
+# under the current Apply run, including diagnostics for an incomplete scan.
+lynis_binary() {
+    local path
+    for path in /usr/sbin/lynis /usr/bin/lynis; do
+        if [[ -x $path ]]; then printf '%s\n' "$path"; return 0; fi
+    done
+    return 1
+}
+
+lynis_collect() (
+    umask 077
+    local phase=$1 dir=$2 bin rc=0
+    if ! bin=$(lynis_binary); then
+        printf 'Installing the Lynis audit tool before the %s scan.\n' "$phase" >"$dir/setup.txt"
+        ctl_index X.6 && (umask 022; apply_one "$CI") && bin=$(lynis_binary) || {
+            echo "Lynis installation failed. See $RUN_LOG." >&2
+            return 1
+        }
+    fi
+    cd / || return 1
+    LC_ALL=C "$bin" audit system --quick --no-colors --log-file "$dir/lynis.log" \
+        --report-file "$dir/report.dat" </dev/null || rc=$?
+    # A configured error-on-warnings policy returns 78 even for a complete audit.
+    ((rc == 0 || rc == 78)) || { echo "Lynis exited with status $rc." >&2; return 1; }
+    LC_ALL=C awk -F= '
+        $1 == "lynis_version" && $2 ~ /^[0-9][0-9A-Za-z.+~-]*$/ {version=$2}
+        $1 == "hardening_index" && $2 ~ /^[0-9]+$/ && $2+0 <= 100 {index_value=$2; score_seen=1}
+        $1 == "lynis_tests_done" && $2 ~ /^[0-9]+$/ && $2+0 > 0 {tests=$2}
+        $1 == "report_datetime_end" && length($2) {ended=1}
+        /^warning\[\]=/ {warnings++}
+        /^suggestion\[\]=/ {suggestions++}
+        END {
+            if (!(version && score_seen && tests && ended)) exit 1
+            print version, index_value, tests, warnings+0, suggestions+0
+        }' "$dir/report.dat" >"$dir/metrics.tmp" || return 1
+    # Report values may include terminal escapes or host-controlled strings.
+    LC_ALL=C awk -F'|' '/^(warning|suggestion)\[\]=/ {
+        type = ($0 ~ /^warning/) ? "Warning" : "Suggestion"
+        sub(/^[^=]*=/, "", $1)
+        line = type " " $1 "  " $2
+        if ($3 != "" && $3 != "-") line = line " (" $3 ")"
+        gsub(/[^ -~]/, "?", line)
+        print line
+    }' "$dir/report.dat" | LC_ALL=C sort -u >"$dir/findings.txt" || return 1
+    mv "$dir/metrics.tmp" "$dir/metrics"
+)
+
+lynis_summary() {
+    local phase dir v index_value tests warnings suggestions
+    printf 'Lynis system audit\n\n%-8s %-10s %8s %8s %9s %12s\n' Phase Version Index Tests Warnings Suggestions
+    for phase in before after; do
+        dir=$lynis_dir/$phase
+        if [[ -s $dir/metrics ]]; then
+            read -r v index_value tests warnings suggestions <"$dir/metrics"
+            printf '%-8s %-10s %8s %8s %9s %12s\n' "$phase" "$v" "$index_value" "$tests" "$warnings" "$suggestions"
+        elif [[ -d $dir ]]; then
+            printf '%-8s Incomplete. See %s/console.log\n' "$phase" "$dir"
+        else
+            printf '%-8s No scan recorded\n' "$phase"
+        fi
+    done
+    for phase in before after; do
+        [[ -f $lynis_dir/$phase/setup.txt ]] && cat "$lynis_dir/$phase/setup.txt"
+    done
+    if [[ -s $lynis_dir/before/metrics && -s $lynis_dir/after/metrics ]]; then
+        printf '\nOnly reported before\n'
+        LC_ALL=C comm -23 "$lynis_dir/before/findings.txt" "$lynis_dir/after/findings.txt"
+        printf '\nOnly reported after\n'
+        LC_ALL=C comm -13 "$lynis_dir/before/findings.txt" "$lynis_dir/after/findings.txt"
+    fi
+    for phase in after before; do
+        [[ -s $lynis_dir/$phase/metrics ]] || continue
+        printf '\nFindings from the %s scan\n' "$phase"
+        cat "$lynis_dir/$phase/findings.txt"
+        break
+    done
+    printf '\nFull reports and logs: %s\n' "$lynis_dir"
+}
+
+lynis_offer() {
+    local phase=$1 ui=$2 answer message="Run a Lynis system audit $1 hardening?" dir
+    [[ $LYNIS_MODE == skip ]] && return 0
+    lynis_binary >/dev/null || message+=" This also installs the Lynis package from your configured APT repositories."
+    if [[ $LYNIS_MODE == ask ]]; then
+        if [[ $ui == tui ]]; then
+            dialog "Lynis · $phase hardening" 117 "$message" "Skip|Run audit" 0
+            ((DLG == 1)) || return 0
+        else
+            ((!ASSUME_YES)) && [[ -t 0 ]] || return 0
+            read -rp "  $message [y/N] " answer && [[ $answer == [yY]* ]] || return 0
+        fi
+    fi
+    if [[ -z $lynis_dir ]]; then lynis_dir=$(mktemp -d "$RUN_DIR/lynis.XXXXXX"); fi
+    dir=$lynis_dir/$phase
+    if [[ -z $lynis_dir ]] || ! mkdir -m 700 "$dir"; then
+        if [[ $ui == tui ]]; then dialog "Lynis" 203 "Cannot create a private audit directory in $RUN_DIR." "OK"
+        else say "  Cannot save the Lynis audit in $RUN_DIR."; fi
+        return 0
+    fi
+    if [[ $ui == tui ]]; then
+        RUN_PHASE_TXT="Lynis system audit · $phase hardening …"
+        lynis_collect "$phase" "$dir" >"$dir/console.log" 2>&1 &
+        run_wait $!
+    else
+        say "  Running Lynis ($phase hardening)…"
+        lynis_collect "$phase" "$dir" >"$dir/console.log" 2>&1
+    fi
+    load_pkgs
+    lynis_summary >"$lynis_dir/summary.txt"
+    if [[ $ui == tui ]]; then viewer "Lynis · $phase hardening" "$lynis_dir/summary.txt"
+    else cat "$lynis_dir/summary.txt"; fi
+    return 0
+}
+
 cli_apply() {
+    local lynis_dir=""
     apply_guard
     cli_scan
     select_from_arg
@@ -4445,6 +4591,7 @@ cli_apply() {
     local ok=0 bad=0
     if take_snapshot; then say "  Snapshot of /etc saved: ${CYN}$SNAPSHOT${R}"
     else say "  ${YEL}⚠ could not save a snapshot of /etc in $SNAP_DIR — each changed file is still backed up${R}"; fi
+    lynis_offer before cli
     selected_in_order
     for i in "${SEL_ORDER[@]}"; do
         ((cnt++))
@@ -4455,8 +4602,10 @@ cli_apply() {
     done
     printf '  %-74s ' "Activating changes (initramfs, GRUB, sshd, auditd)…"
     finalize_run && say "${GRN}✔${R}"
+    lynis_offer after cli
     commit_journals
     combined_plan >"$RUN_DIR/report.txt"
+    [[ -n $lynis_dir ]] && printf '\nLynis results: %s/summary.txt\n' "$lynis_dir" >>"$RUN_DIR/report.txt"
     cli_scan
     history_add apply "$ok" "$bad" "$before" "$SCORE" "$NSEL control(s)"
     say ""
@@ -5523,7 +5672,7 @@ run_task() { # mode index — one task of a run (called in a subshell)
 }
 # run_ui MODE [preview] — MODE: apply | dry (controls in SEL_ORDER) · undo (SEL_ORDER) · pkgadd | pkgrm (RUN_PKGS)
 run_ui() {
-    local mode=$1 preview=${2:-0} n k i rc before=$SCORE what verb
+    local mode=$1 preview=${2:-0} n k i rc before=$SCORE what verb lynis_dir=""
     DRY_RUN=0
     [[ $mode == dry || $preview == 1 ]] && DRY_RUN=1
     RUN_IDS=() RUN_TITLES=()
@@ -5551,6 +5700,7 @@ run_ui() {
         run_wait $!
         SNAPSHOT=$(cat "$RUN_DIR/snapshot" 2>/dev/null)
     fi
+    if [[ $mode == apply && $DRY_RUN == 0 ]]; then lynis_offer before tui; fi
     for ((k = 0; k < n; k++)); do
         RUN_CUR=$k RUN_ST[k]=run RUN_TS=${EPOCHREALTIME/[.,]/}
         RUN_PHASE_TXT="${SPIN[0]} ${RUN_IDS[k]}  ${RUN_TITLES[k]}"
@@ -5573,8 +5723,12 @@ run_ui() {
     (finalize_run; echo "$REBOOT_NEEDED" >"$RUN_DIR/reboot") </dev/null >>"$RUN_LOG" 2>&1 &
     run_wait $!
     REBOOT_NEEDED=$(cat "$RUN_DIR/reboot" 2>/dev/null || echo 0)
-    [[ $mode == apply && $DRY_RUN == 0 ]] && commit_journals
+    if [[ $mode == apply && $DRY_RUN == 0 ]]; then
+        lynis_offer after tui
+        commit_journals
+    fi
     combined_plan >"$RUN_DIR/report.txt"
+    [[ -n $lynis_dir ]] && printf '\nLynis results: %s/summary.txt\n' "$lynis_dir" >>"$RUN_DIR/report.txt"
     local ok=0 err=0 failed="" first_err=-1
     for ((k = 0; k < n; k++)); do
         if [[ ${RUN_ST[k]} == err ]]; then
@@ -6710,4 +6864,4 @@ main() {
     esac
 }
 
-main "$@"
+if [[ ${BASH_SOURCE[0]} == "$0" ]]; then main "$@"; fi
